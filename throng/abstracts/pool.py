@@ -1,12 +1,12 @@
 from dataclasses import dataclass
-from queue import Queue, Empty
+from queue import Empty, Queue
 from threading import Thread
-from typing import List, Optional, Protocol, Union
+from typing import List, Optional, Protocol, Type, Union
 
-from cantok import SimpleToken
+from cantok import AbstractToken, DefaultToken, SimpleToken
 
-from throng import IsolateIsDestroyedError, IsolatePoolKilledError, ThrongError
 from throng.abstracts.results import RunResultProtocol
+from throng.errors import IsolateIsDestroyedError, IsolatePoolKilledError, ThrongError
 
 
 @dataclass

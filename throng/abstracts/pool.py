@@ -1,5 +1,5 @@
 from dataclasses import dataclass
-from queue import Queue
+from queue import Queue, Empty
 from threading import Thread
 from typing import List, Optional, Protocol, Union
 
@@ -81,7 +81,7 @@ class IsolatePool:
     def work(self, runner_creator: LazyCommandRunnerCreator) -> None:
         while self.token:
             task: Future = self.queue.get_nowait()
-            if task is None:
+            if task is Empty:
                 continue
 
             times = 0

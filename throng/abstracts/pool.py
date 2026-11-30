@@ -6,7 +6,7 @@ from typing import List, Optional, Protocol, Type, Union
 from cantok import AbstractToken, DefaultToken, SimpleToken
 
 from throng.abstracts.results import RunResultProtocol
-from throng.errors import IsolateIsDestroyedError, IsolatePoolKilledError, ThrongError
+from throng.errors import IsolateIsDestroyedError, IsolatePoolKilledError
 
 
 @dataclass
@@ -43,8 +43,9 @@ class LazyCommandRunnerCreator:
 
     def reset(self) -> None:
         if self.reuse and self.isolate is not None:
-            self.isolate.kill()
+            isolate = self.isolate
             self.isolate = None
+            isolate.kill()
 
 
 class IsolatePool:
@@ -86,23 +87,23 @@ class IsolatePool:
             except Empty:
                 continue
 
-            times = 0
-            while times <= self.retry:
-                runner: CommandRunnerProtocol = runner_creator.get_runner()
+            try:
+                times = 0
+                while times <= self.retry:
+                    runner: CommandRunnerProtocol = runner_creator.get_runner()
 
-                try:
-                    results = [runner.run(command) for command in task.series]
-                    task.results.extend(results)
-                    break
-                except IsolateIsDestroyedError:
-                    runner_creator.reset()
-                    times += 1
-                except ThrongError as e:
-                    task.exception = e
-                    break
-
-            task.done = True
-            self.queue.task_done()
+                    try:
+                        results = [runner.run(command) for command in task.series]
+                        task.results.extend(results)
+                        break
+                    except IsolateIsDestroyedError:
+                        runner_creator.reset()
+                        times += 1
+            except BaseException as e:  # noqa: BLE001
+                task.exception = e
+            finally:
+                task.done = True
+                self.queue.task_done()
 
     def kill(self) -> None:
         self.killed = True

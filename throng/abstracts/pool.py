@@ -13,7 +13,7 @@ from throng.abstracts.results import RunResultProtocol
 class Future:
     series: List[str]
     results: List[RunResultProtocol]
-    exception: Optional[BaseException]
+    exception: Optional[BaseException] = None
     done: bool = False
 
 
@@ -74,7 +74,7 @@ class IsolatePool:
             raise ValueError
 
         wrapped_series = list(series) if isinstance(series, list) else [series]
-        future = Future(series, [])
+        future = Future(wrapped_series, [])
         self.queue.put(future)
         return future
 

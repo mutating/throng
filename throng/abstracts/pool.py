@@ -81,8 +81,9 @@ class IsolatePool:
 
     def work(self, runner_creator: LazyCommandRunnerCreator) -> None:
         while self.token:
-            task: Future = self.queue.get_nowait()
-            if task is Empty:
+            try:
+                task: Future = self.queue.get_nowait()
+            except Empty:
                 continue
 
             times = 0

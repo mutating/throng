@@ -93,11 +93,13 @@ class IsolatePool:
                 try:
                     results = [runner.run(command) for command in task.series]
                     task.results.extend(results)
+                    break
                 except IsolateIsDestroyedError:
                     runner_creator.reset()
                     times += 1
                 except ThrongError as e:
                     task.exception = e
+                    break
 
             task.done = True
             self.queue.task_done()

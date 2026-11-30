@@ -7,14 +7,14 @@ from cantok import AbstractToken, DefaultToken
 from printo import describe_call, not_none
 
 from throng.abstracts.abstract_isolate import AbstractIsolate
-from throng.abstracts.results import RunResultProtocol
 from throng.abstracts.pool import IsolatePool
+from throng.abstracts.results import RunResultProtocol
 from throng.errors import (
     ArgumentsRedefinitionError,
     CannotCancelNonExistingIsolateError,
     InterruptedInstallationError,
-    PreparationCommandFailedError,
     IsolateIsDestroyedError,
+    PreparationCommandFailedError,
 )
 
 
@@ -66,7 +66,7 @@ class AbstractManager(ABC):
 
     def run(self, command: str, token: AbstractToken = DefaultToken(), exception: Union[bool, BaseException, Type[BaseException]] = False, retry: int = 3) -> RunResultProtocol:  # noqa: B008
         if retry < 0:
-            raise ValueError()
+            raise ValueError
 
         times = 0
 

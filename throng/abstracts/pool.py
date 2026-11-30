@@ -1,12 +1,12 @@
-from typing import List, Union, Protocol, Optional
-from threading import Thread
-from queue import Queue
 from dataclasses import dataclass
+from queue import Queue
+from threading import Thread
+from typing import List, Optional, Protocol, Union
 
 from cantok import SimpleToken
 
+from throng import IsolateIsDestroyedError, IsolatePoolKilledError, ThrongError
 from throng.abstracts.results import RunResultProtocol
-from throng import ThrongError, IsolatePoolKilledError, IsolateIsDestroyedError
 
 
 @dataclass
@@ -49,9 +49,9 @@ class LazyCommandRunnerCreator:
 class IsolatePool:
     def __init__(self, manager: 'AbstractManager', size: int, reuse: bool, state: Optional[bytes], retry: int) -> None:
         if size <= 0:
-            raise ValueError()
+            raise ValueError
         if retry <= 0:
-            raise ValueError()
+            raise ValueError
 
         self.manager = manager
         self.queue = Queue()
@@ -71,7 +71,7 @@ class IsolatePool:
         if self.killed:
             raise IsolatePoolKilledError()
         if not series:
-            raise ValueError()
+            raise ValueError
 
         wrapped_series = list(series) if isinstance(series, list) else [series]
         future = Future(series, [])
@@ -91,7 +91,7 @@ class IsolatePool:
                 try:
                     results = [runner.run(command) for command in task.series]
                     task.results.extend(results)
-                except IsolateIsDestroyedError as e:
+                except IsolateIsDestroyedError:
                     runner_creator.reset()
                     times += 1
                 except ThrongError as e:

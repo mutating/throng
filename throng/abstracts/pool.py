@@ -23,8 +23,9 @@ class CommandRunnerProtocol(Protocol):
 
 
 class LazyCommandRunnerCreator:
-    def __init__(self, manager: 'AbstractManager', reuse: bool) -> None:
+    def __init__(self, manager: 'AbstractManager', state: bytes, reuse: bool) -> None:
         self.manager = manager
+        self.state = state
         self.reuse = reuse
         self.isolate: Optional[CommandRunnerProtocol] = None
 
@@ -37,7 +38,7 @@ class LazyCommandRunnerCreator:
         if self.isolate is not None:
             return self.isolate
 
-        self.isolate = self.manager.get()
+        self.isolate = self.manager.get(self.state)
         return self.isolate
 
     def reset(self) -> None:
@@ -60,10 +61,10 @@ class IsolatePool:
         self.retry = retry
 
         self.threads = []
-        real_state = state if state is not None else self.manager.read()
-        for index in range(size):
-            runner_creator = LazyCommandRunnerCreator(manager, reuse)
-            thread = Thread(target=worker, args=(runner_creator,))
+        self.state = state if state is not None else self.manager.read()
+        for _ in range(size):
+            runner_creator = LazyCommandRunnerCreator(manager, self.state, reuse)
+            thread = Thread(target=self.work, args=(runner_creator,))
             thread.start()
             self.threads.append(thread)
 

@@ -1,6 +1,6 @@
 from dataclasses import dataclass
 from queue import Empty, Queue
-from threading import Thread
+from threading import Lock, Thread
 from typing import List, Optional, Protocol, Type, Union
 
 from cantok import AbstractToken, DefaultToken, SimpleToken
@@ -60,6 +60,7 @@ class IsolatePool:
         self.token = SimpleToken()
         self.killed = False
         self.retry = retry
+        self.lock = Lock()
 
         self.threads = []
         self.state = state if state is not None else self.manager.read()
@@ -70,15 +71,16 @@ class IsolatePool:
             self.threads.append(thread)
 
     def run(self, series: Union[str, List[str]]) -> Future:
-        if self.killed:
-            raise IsolatePoolKilledError()
-        if not series:
-            raise ValueError
+        with self.lock:
+            if self.killed:
+                raise IsolatePoolKilledError()
+            if not series:
+                raise ValueError
 
-        wrapped_series = list(series) if isinstance(series, list) else [series]
-        future = Future(wrapped_series, [])
-        self.queue.put(future)
-        return future
+            wrapped_series = list(series) if isinstance(series, list) else [series]
+            future = Future(wrapped_series, [])
+            self.queue.put(future)
+            return future
 
     def work(self, runner_creator: LazyCommandRunnerCreator) -> None:
         while self.token:
@@ -106,7 +108,9 @@ class IsolatePool:
                 self.queue.task_done()
 
     def kill(self) -> None:
-        self.killed = True
+        with self.lock:
+            self.killed = True
+
         self.queue.join()
         self.token.cancel()
 

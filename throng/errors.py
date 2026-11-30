@@ -8,6 +8,16 @@ class ThrongError(Exception):
     ...  # pragma: no cover
 
 
+class IsolateIsDestroyedError(ThrongError):
+    """
+    An exception applies to situations where an isolate was previously created but was damaged or destroyed prematurely due to infrastructure issues.
+
+    For example, if the computer where it was hosted lost power, or if the connection to it was lost.
+
+    In such cases, it is recommended to recreate the isolate without expecting the data from the previous isolate to be preserved.
+    """
+
+
 class CannotCancelNonExistingIsolateError(ThrongError, RuntimeError):
     ...  # pragma: no cover
 
@@ -46,3 +56,7 @@ class NotSuccessfulRunError(ThrongError, RuntimeError):
         super().__init__(message)
         self.message = message
         self.result = result
+
+
+class IsolatePoolKilledError(ThrongError):
+    ...  # pragma: no cover

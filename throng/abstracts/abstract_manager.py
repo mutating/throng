@@ -8,11 +8,13 @@ from printo import describe_call, not_none
 
 from throng.abstracts.abstract_isolate import AbstractIsolate
 from throng.abstracts.results import RunResultProtocol
+from throng.abstracts.pool import IsolatePool
 from throng.errors import (
     ArgumentsRedefinitionError,
     CannotCancelNonExistingIsolateError,
     InterruptedInstallationError,
     PreparationCommandFailedError,
+    IsolateIsDestroyedError,
 )
 
 
@@ -62,9 +64,20 @@ class AbstractManager(ABC):
     def scope(self) -> ContextIsolateManager:
         return ContextIsolateManager(self)
 
-    def run(self, command: str, token: AbstractToken = DefaultToken(), exception: Union[bool, BaseException, Type[BaseException]] = False) -> RunResultProtocol:  # noqa: B008
-        with self.scope(token=token) as runner:
-            return runner.run(command, token=token, exception=exception)
+    def run(self, command: str, token: AbstractToken = DefaultToken(), exception: Union[bool, BaseException, Type[BaseException]] = False, retry: int = 3) -> RunResultProtocol:  # noqa: B008
+        if retry < 0:
+            raise ValueError()
+
+        times = 0
+
+        while times <= retry:
+            try:
+                with self.scope(token=token) as runner:
+                    return runner.run(command, token=token, exception=exception)
+            except IsolateIsDestroyedError:
+                times += 1
+
+        raise IsolateIsDestroyedError()
 
     def chain(self, *commands: str, token: AbstractToken = DefaultToken(), exception: Union[bool, BaseException, Type[BaseException]] = False) -> List[RunResultProtocol]:  # noqa: B008
         with self.scope(token=token) as runner:
@@ -92,6 +105,14 @@ class AbstractManager(ABC):
                 raise PreparationCommandFailedError from e
 
         return isolate
+
+    def get_pool(self, *, size: int, reuse: bool, state: Optional[bytes] = None, retry: int = 3) -> IsolatePool:
+        return IsolatePool(
+            manager=self,
+            size=size,
+            reuse=reuse,
+            state=state,
+        )
 
     @abstractmethod
     def _get(self, state: bytes, token: AbstractToken = DefaultToken()) -> AbstractIsolate:  # noqa: B008

@@ -112,6 +112,7 @@ class AbstractManager(ABC):
             size=size,
             reuse=reuse,
             state=state,
+            retry=retry,
         )
 
     @abstractmethod

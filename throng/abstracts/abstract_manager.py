@@ -7,7 +7,6 @@ from cantok import AbstractToken, DefaultToken
 from printo import describe_call, not_none
 
 from throng.abstracts.abstract_isolate import AbstractIsolate
-from throng.abstracts.pool import IsolatePool
 from throng.abstracts.results import RunResultProtocol
 from throng.errors import (
     ArgumentsRedefinitionError,
@@ -22,20 +21,23 @@ class ContextIsolateManager:
     manager: 'AbstractManager'
     isolate: Optional[AbstractIsolate]
     token: Optional[AbstractToken]
+    state: Optional[bytes]
 
     def __init__(self, manager: 'AbstractManager') -> None:
         self.manager = manager
         self.isolate = None
         self.token = None
+        self.state = None
 
-    def __call__(self, token: AbstractToken = DefaultToken()) -> 'ContextIsolateManager':  # noqa: B008
-        if self.token is not None:
-            raise ArgumentsRedefinitionError('The token was already defined earlier.')
+    def __call__(self, token: AbstractToken = DefaultToken(), state: Optional[bytes] = None) -> 'ContextIsolateManager':  # noqa: B008
+        if self.token is not None or self.state is not None:
+            raise ArgumentsRedefinitionError('The token or the state were already defined earlier.')
         self.token = token
+        self.state = state
         return self
 
     def __enter__(self) -> AbstractIsolate:
-        state = self.manager.read()
+        state = self.state if self.state is not None else self.manager.read()
         if self.token is None:
             self.isolate = self.manager.get(state)
         else:
@@ -64,23 +66,23 @@ class AbstractManager(ABC):
     def scope(self) -> ContextIsolateManager:
         return ContextIsolateManager(self)
 
-    def run(self, command: str, token: AbstractToken = DefaultToken(), exception: Union[bool, BaseException, Type[BaseException]] = False, retry: int = 3) -> RunResultProtocol:  # noqa: B008
-        if retry < 0:
+    def run(self, command: str, token: AbstractToken = DefaultToken(), exception: Union[bool, BaseException, Type[BaseException]] = False, infrastructure_retries: int = 3, state: Optional[bytes] = None) -> RunResultProtocol:  # noqa: B008
+        if infrastructure_retries < 0:
             raise ValueError
 
-        times = 0
+        remaining_retries = infrastructure_retries
 
-        while times <= retry:
+        while True:
             try:
-                with self.scope(token=token) as runner:
+                with self.scope(token=token, state=state) as runner:
                     return runner.run(command, token=token, exception=exception)
             except IsolateIsDestroyedError:
-                times += 1
+                if remaining_retries < 1:
+                    raise
+                remaining_retries -= 1
 
-        raise IsolateIsDestroyedError()
-
-    def chain(self, *commands: str, token: AbstractToken = DefaultToken(), exception: Union[bool, BaseException, Type[BaseException]] = False) -> List[RunResultProtocol]:  # noqa: B008
-        with self.scope(token=token) as runner:
+    def chain(self, *commands: str, token: AbstractToken = DefaultToken(), exception: Union[bool, BaseException, Type[BaseException]] = False, state: Optional[bytes] = None) -> List[RunResultProtocol]:  # noqa: B008
+        with self.scope(token=token, state=state) as runner:
             return runner.chain(*commands, token=token, exception=exception)
 
     def get(self, state: bytes, token: AbstractToken = DefaultToken()) -> AbstractIsolate:  # noqa: B008
@@ -106,13 +108,15 @@ class AbstractManager(ABC):
 
         return isolate
 
-    def get_pool(self, *, size: int, reuse: bool, state: Optional[bytes] = None, retry: int = 3) -> IsolatePool:
+    def get_pool(self, *, size: int, reuse: bool, state: Optional[bytes] = None, infrastructure_retries: int = 3) -> 'IsolatePool':
+        from throng.abstracts.pool.pool import IsolatePool  # noqa: PLC0415
+
         return IsolatePool(
             manager=self,
             size=size,
             reuse=reuse,
             state=state,
-            retry=retry,
+            infrastructure_retries=infrastructure_retries,
         )
 
     @abstractmethod

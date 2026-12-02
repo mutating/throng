@@ -42,8 +42,7 @@ class IsolatePool:
             if not series:
                 raise ValueError
 
-            wrapped_series = list(series) if isinstance(series, list) else [series]
-            future = Future(wrapped_series, [])
+            future = Future(list(series) if isinstance(series, list) else series, [])
             self.queue.put(future)
             return future
 
@@ -55,13 +54,16 @@ class IsolatePool:
                 continue
 
             try:
+                series = task.series
                 remaining_retries = self.infrastructure_retries
                 while True:
                     runner: CommandRunnerProtocol = runner_creator.get_runner()
 
                     try:
-                        results = [runner.run(command) for command in task.series]
-                        task.results.extend(results)
+                        if isinstance(series, str):
+                            task.results.append(runner.run(series))
+                        else:
+                            task.results.extend(runner.chain(*series))
                         break
                     except IsolateIsDestroyedError:
                         runner_creator.reset()

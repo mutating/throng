@@ -1,4 +1,4 @@
-from typing import Optional, Type, Union
+from typing import List, Optional, Type, Union
 
 from cantok import AbstractToken, DefaultToken
 
@@ -15,6 +15,15 @@ class ProxyManagerWithState(AbstractManager):
     def run(self, command: str, token: AbstractToken = DefaultToken(), exception: Union[bool, BaseException, Type[BaseException]] = False, infrastructure_retries: int = 0, state: Optional[bytes] = None) -> RunResultProtocol:  # noqa: B008
         return self.manager.run(
             command,
+            token=token,
+            exception=exception,
+            infrastructure_retries=infrastructure_retries,
+            state=self.state if state is None else state,
+        )
+
+    def chain(self, *commands: str, token: AbstractToken = DefaultToken(), exception: Union[bool, BaseException, Type[BaseException]] = False, infrastructure_retries: int = 0, state: Optional[bytes] = None) -> List[RunResultProtocol]:  # noqa: B008
+        return self.manager.chain(
+            *commands,
             token=token,
             exception=exception,
             infrastructure_retries=infrastructure_retries,

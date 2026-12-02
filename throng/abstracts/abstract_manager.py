@@ -73,17 +73,28 @@ class AbstractManager(ABC):
         remaining_retries = infrastructure_retries
 
         while True:
+            result: Optional[RunResultProtocol] = None
             try:
                 with self.scope(token=token, state=state) as runner:
-                    return runner.run(command, token=token, exception=exception)
+                    result = runner.run(command, token=token, exception=exception)
             except IsolateIsDestroyedError:
+                if result is not None:
+                    return result
                 if remaining_retries < 1:
                     raise
                 remaining_retries -= 1
+            else:
+                return result
 
     def chain(self, *commands: str, token: AbstractToken = DefaultToken(), exception: Union[bool, BaseException, Type[BaseException]] = False, state: Optional[bytes] = None) -> List[RunResultProtocol]:  # noqa: B008
-        with self.scope(token=token, state=state) as runner:
-            return runner.chain(*commands, token=token, exception=exception)
+        results: Optional[List[RunResultProtocol]] = None
+        try:
+            with self.scope(token=token, state=state) as runner:
+                results = runner.chain(*commands, token=token, exception=exception)
+        except IsolateIsDestroyedError:
+            if results is None:
+                raise
+        return results
 
     def get(self, state: bytes, token: AbstractToken = DefaultToken()) -> AbstractIsolate:  # noqa: B008
         isolate = self._get(state, token=token)

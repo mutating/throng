@@ -12,14 +12,7 @@ class ProxyManagerWithState(AbstractManager):
         self.manager = manager
         self.state = state
 
-    def run(
-        self,
-        command: str,
-        token: AbstractToken = DefaultToken(),  # noqa: B008
-        exception: Union[bool, BaseException, Type[BaseException]] = False,
-        infrastructure_retries: int = 0,
-        state: Optional[bytes] = None,
-    ) -> RunResultProtocol:
+    def run(self, command: str, token: AbstractToken = DefaultToken(), exception: Union[bool, BaseException, Type[BaseException]] = False, infrastructure_retries: int = 0, state: Optional[bytes] = None) -> RunResultProtocol:  # noqa: B008
         return self.manager.run(
             command,
             token=token,

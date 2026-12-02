@@ -1211,6 +1211,51 @@ def test_pooled_run_preserves_result_when_cleanup_fails(monkeypatch):
     isolate.kill.assert_called_once_with()
 
 
+def test_chain_restarts_on_a_new_isolate_after_infrastructure_failure(monkeypatch):
+    """Repeat preparation and execution on one fresh isolate after losing the first."""
+    manager = LocalManager('.', None)
+    first, second = Mock(spec=AbstractIsolate), Mock(spec=AbstractIsolate)
+    first.chain = MethodType(AbstractIsolate.chain, first)
+    second.chain = MethodType(AbstractIsolate.chain, second)
+    first.run.side_effect = [SimpleRunResult(True), IsolateIsDestroyedError('worker lost during execution')]
+    expected = [SimpleRunResult(True), SimpleRunResult(True, 0, 'completed')]
+    second.run.side_effect = expected
+    get = Mock(side_effect=[first, second])
+    monkeypatch.setattr(manager, 'get', get)
+
+    token = SimpleToken()
+    assert manager.chain('prepare', 'command', token=token, infrastructure_retries=1, state=b'snapshot') == expected
+
+    commands = [call('prepare', token=token, exception=False), call('command', token=token, exception=False)]
+    assert get.call_args_list == [call(b'snapshot', token=token), call(b'snapshot', token=token)]
+    assert first.run.call_args_list == commands
+    assert second.run.call_args_list == commands
+    first.kill.assert_called_once_with()
+    second.kill.assert_called_once_with()
+
+
+@pytest.mark.parametrize('infrastructure_retries', [0, 2])
+def test_chain_propagates_the_last_infrastructure_error(monkeypatch, infrastructure_retries):
+    """Use the configured number of retries and raise the original final error."""
+    manager = LocalManager('.', None)
+    attempts = infrastructure_retries + 1
+    isolates = [Mock(spec=AbstractIsolate) for _ in range(attempts)]
+    errors = [IsolateIsDestroyedError(f'worker lost on attempt {index}') for index in range(attempts)]
+    get = Mock(side_effect=isolates)
+    monkeypatch.setattr(manager, 'get', get)
+    for isolate, error in zip(isolates, errors):
+        isolate.chain.side_effect = error
+
+    with pytest.raises(IsolateIsDestroyedError) as caught:
+        manager.chain('command', infrastructure_retries=infrastructure_retries)
+
+    assert caught.value is errors[-1]
+    assert get.call_count == attempts
+    for isolate in isolates:
+        isolate.chain.assert_called_once()
+        isolate.kill.assert_called_once_with()
+
+
 @pytest.mark.parametrize(
     ('first_method', 'second_method'),
     [('run', 'run'), ('chain', 'chain'), ('run', 'chain'), ('chain', 'run')],

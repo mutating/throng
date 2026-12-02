@@ -1211,6 +1211,37 @@ def test_pooled_run_preserves_result_when_cleanup_fails(monkeypatch):
     isolate.kill.assert_called_once_with()
 
 
+@pytest.mark.parametrize(
+    ('series', 'method', 'commands'),
+    [('command', 'run', ('command',)), (['command'], 'chain', ('command',)), (['prepare', 'command'], 'chain', ('prepare', 'command'))],
+)
+def test_pool_dispatches_commands_and_series(monkeypatch, series, method, commands):
+    """Keep the input shape and delegate through the plugin with a single retry budget."""
+    manager = LocalManager('.', None)
+    handlers = Mock()
+    result = SimpleRunResult(True)
+    expected = [result for _ in commands]
+    handlers.run.return_value = result
+    handlers.chain.return_value = expected
+    monkeypatch.setattr(manager, 'run', handlers.run)
+    monkeypatch.setattr(manager, 'chain', handlers.chain)
+
+    pool = manager.get_pool(size=1, reuse=False, state=b'snapshot')
+    try:
+        future = pool.run(series)
+    finally:
+        pool.kill()
+
+    assert future.series == series
+    if isinstance(series, list):
+        assert future.series is not series
+    assert future.done
+    assert future.exception is None
+    assert future.results == expected
+    token = getattr(handlers, method).call_args.kwargs['token']
+    assert handlers.mock_calls == [getattr(call, method)(*commands, token=token, exception=False, infrastructure_retries=0, state=b'snapshot')]
+
+
 def test_chain_restarts_on_a_new_isolate_after_infrastructure_failure(monkeypatch):
     """Repeat preparation and execution on one fresh isolate after losing the first."""
     manager = LocalManager('.', None)

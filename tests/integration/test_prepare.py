@@ -491,6 +491,30 @@ def test_prepare_finishes_in_order_before_use(
     assert prepare == original_prepare
 
 
+@pytest.mark.parametrize('reuse', [False, True])
+def test_pool_series_shares_one_isolate(tmp_path, monkeypatch, reuse):
+    """A command in a pooled series can read a file prepared by the preceding command."""
+    manager = directories(tmp_path)
+    created = record_created_isolates(monkeypatch, manager)
+    prepare = run_python_command("from pathlib import Path; Path('prepared').write_text('ready')")
+    read = run_python_command("from pathlib import Path; print(Path('prepared').read_text())")
+
+    pool = manager.get_pool(size=1, reuse=reuse)
+    try:
+        future = pool.run([prepare, read])
+    finally:
+        pool.kill()
+
+    assert future.done
+    assert future.exception is None
+    assert [result.success for result in future.results] == [True, True]
+    assert future.results[1].stdout == 'ready\n'
+    assert len(created) == 1
+    isolate, _ = created[0]
+    assert not isolate.path.exists()
+    isolate.kill.assert_called_once_with()
+
+
 def test_prepare_runs_for_each_new_isolate(tmp_path, builtin_plugin_name, recorded_executions):
     """Prepare each new isolate once without rerunning preparation for later commands."""
     command = run_python_command(

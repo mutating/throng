@@ -1,3 +1,4 @@
+import sys
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from pathlib import Path
@@ -1209,6 +1210,34 @@ def test_pooled_run_preserves_result_when_cleanup_fails(monkeypatch):
     get.assert_called_once()
     isolate.run.assert_called_once()
     isolate.kill.assert_called_once_with()
+
+
+def test_pool_kill_attempts_all_cleanup_and_reports_errors(monkeypatch):
+    """Attempt every cleanup and report failures according to the Python version."""
+    pool = LocalManager('.', None).get_pool(size=3, reuse=True)
+    first_error = IsolateIsDestroyedError('first cleanup failed')
+    second_error = OSError('second cleanup failed')
+    resets = [
+        Mock(side_effect=first_error),
+        Mock(side_effect=second_error),
+        Mock(return_value=None),
+    ]
+    for creator, reset in zip(pool.creators, resets):
+        monkeypatch.setattr(creator, 'reset', reset)
+
+    if sys.version_info >= (3, 11):
+        with pytest.raises(ExceptionGroup) as grouped:
+            pool.kill()
+
+        assert grouped.value.exceptions == (first_error, second_error)
+    else:
+        with pytest.raises(IsolateIsDestroyedError) as caught:
+            pool.kill()
+
+        assert caught.value is first_error
+
+    for reset in resets:
+        reset.assert_called_once_with()
 
 
 @pytest.mark.parametrize(

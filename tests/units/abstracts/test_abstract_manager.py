@@ -17,6 +17,7 @@ from throng.errors import (
     CannotInstallDependencyError,
     InterruptedChainError,
     InterruptedInstallationError,
+    IsolateIsDestroyedError,
     NotSuccessfulRunError,
     NotSupportedCommandError,
     PreparationCommandFailedError,
@@ -1159,6 +1160,55 @@ def test_closed_execution_errors_and_retry(monkeypatch, method, stage):
         getattr(call.replacement, method)('retry', token=passed_token, exception=False),
         call.replacement.kill(),
     ]
+
+
+@pytest.mark.parametrize(
+    ('method', 'commands'),
+    [('run', ('command',)), ('chain', ('first', 'second')), ('chain', ())],
+)
+def test_closed_execution_preserves_result_when_cleanup_fails(monkeypatch, method, commands):
+    """Return the completed result after an infrastructure failure during cleanup."""
+    manager = LocalManager('.', None)
+    isolate = Mock(spec=AbstractIsolate)
+    completed = SimpleRunResult(True)
+    expected = completed if method == 'run' else [completed for _ in commands]
+    execute = getattr(isolate, method)
+    execute.return_value = expected
+    error = IsolateIsDestroyedError('worker lost during cleanup')
+    isolate.kill.side_effect = error
+    get = Mock(return_value=isolate)
+    monkeypatch.setattr(manager, 'get', get)
+
+    assert getattr(manager, method)(*commands) is expected
+
+    get.assert_called_once()
+    execute.assert_called_once()
+    isolate.kill.assert_called_once_with()
+
+
+def test_pooled_run_preserves_result_when_cleanup_fails(monkeypatch):
+    """Deliver the completed result to the future after running the command once."""
+    manager = LocalManager('.', None)
+    isolate = Mock(spec=AbstractIsolate)
+    completed = SimpleRunResult(True)
+    isolate.run.return_value = completed
+    error = IsolateIsDestroyedError('worker lost during cleanup')
+    isolate.kill.side_effect = error
+    get = Mock(return_value=isolate)
+    monkeypatch.setattr(manager, 'get', get)
+
+    pool = manager.get_pool(size=1, reuse=False)
+    try:
+        future = pool.run('command')
+    finally:
+        pool.kill()
+
+    assert future.done
+    assert future.exception is None
+    assert future.results == [completed]
+    get.assert_called_once()
+    isolate.run.assert_called_once()
+    isolate.kill.assert_called_once_with()
 
 
 @pytest.mark.parametrize(

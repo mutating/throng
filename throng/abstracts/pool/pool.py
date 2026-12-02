@@ -1,71 +1,36 @@
-from dataclasses import dataclass
 from queue import Empty, Queue
 from threading import Lock, Thread
-from typing import List, Optional, Protocol, Type, Union
+from typing import List, Optional, Union
 
-from cantok import AbstractToken, DefaultToken, SimpleToken
+from cantok import SimpleToken
 
-from throng.abstracts.results import RunResultProtocol
+from throng.abstracts.pool.future import Future
+from throng.abstracts.pool.lazy_runner_creator import LazyCommandRunnerCreator
+from throng.abstracts.pool.runner_protocol import CommandRunnerProtocol
 from throng.errors import IsolateIsDestroyedError, IsolatePoolKilledError
 
 
-@dataclass
-class Future:
-    series: List[str]
-    results: List[RunResultProtocol]
-    exception: Optional[BaseException] = None
-    done: bool = False
-
-
-class CommandRunnerProtocol(Protocol):
-    def run(self, command: str, token: AbstractToken = DefaultToken(), exception: Union[bool, BaseException, Type[BaseException]] = False) -> RunResultProtocol:
-        ...
-
-
-class LazyCommandRunnerCreator:
-    def __init__(self, manager: 'AbstractManager', state: bytes, reuse: bool) -> None:
-        self.manager = manager
-        self.state = state
-        self.reuse = reuse
-        self.isolate: Optional[CommandRunnerProtocol] = None
-
-    def get_runner(self) -> CommandRunnerProtocol:
-        if self.reuse:
-            return self.get_stable_isolate()
-        return self.manager
-
-    def get_stable_isolate(self) -> CommandRunnerProtocol:
-        if self.isolate is not None:
-            return self.isolate
-
-        self.isolate = self.manager.get(self.state)
-        return self.isolate
-
-    def reset(self) -> None:
-        if self.reuse and self.isolate is not None:
-            isolate = self.isolate
-            self.isolate = None
-            isolate.kill()
-
-
 class IsolatePool:
-    def __init__(self, manager: 'AbstractManager', size: int, reuse: bool, state: Optional[bytes], retry: int) -> None:
+    def __init__(self, manager: 'AbstractManager', size: int, reuse: bool, state: Optional[bytes], infrastructure_retries: int) -> None:
         if size <= 0:
             raise ValueError
-        if retry <= 0:
+        if infrastructure_retries <= 0:
             raise ValueError
 
         self.manager = manager
         self.queue = Queue()
         self.token = SimpleToken()
         self.killed = False
-        self.retry = retry
+        self.infrastructure_retries = infrastructure_retries
         self.lock = Lock()
 
         self.threads = []
         self.state = state if state is not None else self.manager.read()
+        self.creators: List[LazyCommandRunnerCreator] = []
+
         for _ in range(size):
             runner_creator = LazyCommandRunnerCreator(manager, self.state, reuse)
+            self.creators.append(runner_creator)
             thread = Thread(target=self.work, args=(runner_creator,))
             thread.start()
             self.threads.append(thread)
@@ -90,8 +55,8 @@ class IsolatePool:
                 continue
 
             try:
-                times = 0
-                while times <= self.retry:
+                remaining_retries = self.infrastructure_retries
+                while True:
                     runner: CommandRunnerProtocol = runner_creator.get_runner()
 
                     try:
@@ -100,7 +65,9 @@ class IsolatePool:
                         break
                     except IsolateIsDestroyedError:
                         runner_creator.reset()
-                        times += 1
+                        if remaining_retries < 1:
+                            raise
+                        remaining_retries -= 1
             except BaseException as e:  # noqa: BLE001
                 task.exception = e
             finally:
@@ -116,3 +83,6 @@ class IsolatePool:
 
         for thread in self.threads:
             thread.join()
+
+        for runner_creator in self.creators:
+            runner_creator.reset()

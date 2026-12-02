@@ -1,3 +1,4 @@
+import sys
 from queue import Empty, Queue
 from threading import Lock, Thread
 from typing import List, Optional, Union
@@ -7,7 +8,11 @@ from cantok import SimpleToken
 from throng.abstracts.pool.future import Future
 from throng.abstracts.pool.lazy_runner_creator import LazyCommandRunnerCreator
 from throng.abstracts.pool.runner_protocol import CommandRunnerProtocol
-from throng.errors import IsolateIsDestroyedError, IsolatePoolKilledError
+from throng.errors import (
+    CannotKillAgainError,
+    IsolateIsDestroyedError,
+    IsolatePoolKilledError,
+)
 
 
 class IsolatePool:
@@ -78,6 +83,8 @@ class IsolatePool:
 
     def kill(self) -> None:
         with self.lock:
+            if self.killed:
+                raise CannotKillAgainError()
             self.killed = True
 
         self.queue.join()
@@ -86,5 +93,15 @@ class IsolatePool:
         for thread in self.threads:
             thread.join()
 
+        isolate_closing_errors: List[Exception] = []
+
         for runner_creator in self.creators:
-            runner_creator.reset()
+            try:
+                runner_creator.reset()
+            except Exception as error:  # noqa: BLE001
+                isolate_closing_errors.append(error)
+
+        if isolate_closing_errors:
+            if sys.version_info >= (3, 11):  # pragma: no cover (<py311)
+                raise ExceptionGroup('Failed to clean up pool isolates.', isolate_closing_errors)
+            raise isolate_closing_errors[0]  # pragma: no cover (>=py311)

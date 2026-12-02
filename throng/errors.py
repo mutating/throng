@@ -22,6 +22,10 @@ class CannotCancelNonExistingIsolateError(ThrongError, RuntimeError):
     ...  # pragma: no cover
 
 
+class CannotKillAgainError(ThrongError, RuntimeError):
+    ...  # pragma: no cover
+
+
 class NotSupportedCommandError(ThrongError, RuntimeError):
     ...  # pragma: no cover
 

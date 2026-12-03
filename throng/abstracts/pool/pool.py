@@ -62,21 +62,24 @@ class IsolatePool:
                 series = task.series
                 remaining_retries = self.infrastructure_retries
                 while True:
-                    runner: CommandRunnerProtocol = runner_creator.get_runner()
-
                     try:
+                        runner: CommandRunnerProtocol = runner_creator.get_runner()
+
                         if isinstance(series, str):
                             task.results.append(runner.run(series))
                         else:
                             task.results.extend(runner.chain(*series))
                         break
+
                     except IsolateIsDestroyedError:
                         runner_creator.reset()
                         if remaining_retries < 1:
                             raise
                         remaining_retries -= 1
+
             except BaseException as e:  # noqa: BLE001
                 task.exception = e
+
             finally:
                 task.done = True
                 self.queue.task_done()

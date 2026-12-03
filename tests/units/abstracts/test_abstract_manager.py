@@ -1271,6 +1271,55 @@ def test_pool_dispatches_commands_and_series(monkeypatch, series, method, comman
     assert handlers.mock_calls == [getattr(call, method)(*commands, token=token, exception=False, infrastructure_retries=0, state=b'snapshot')]
 
 
+@pytest.mark.parametrize(
+    ('series', 'method', 'commands'),
+    [('command', 'run', ('command',)), (['prepare', 'command'], 'chain', ('prepare', 'command'))],
+)
+def test_pool_retries_isolate_acquisition(monkeypatch, series, method, commands):
+    """Acquire a fresh isolate before executing the task after an infrastructure failure."""
+    manager = LocalManager('.', None)
+    isolate = Mock(spec=AbstractIsolate)
+    completed = SimpleRunResult(True)
+    expected = [completed for _ in commands]
+    isolate.run.return_value = completed
+    isolate.chain.return_value = expected
+    get = Mock(side_effect=[IsolateIsDestroyedError('worker lost during acquisition'), isolate])
+    monkeypatch.setattr(manager, 'get', get)
+
+    pool = manager.get_pool(size=1, reuse=True, state=b'snapshot', infrastructure_retries=1)
+    try:
+        future = pool.run(series)
+    finally:
+        pool.kill()
+
+    assert future.done
+    assert future.exception is None
+    assert future.results == expected
+    assert get.call_args_list == [call(b'snapshot'), call(b'snapshot')]
+    getattr(isolate, method).assert_called_once_with(*commands)
+    isolate.kill.assert_called_once_with()
+
+
+@pytest.mark.parametrize(('error_type', 'attempts'), [(IsolateIsDestroyedError, 3), (OSError, 1)])
+def test_pool_reports_isolate_acquisition_failure(monkeypatch, error_type, attempts):
+    """Retry only infrastructure failures and preserve the final acquisition error."""
+    manager = LocalManager('.', None)
+    errors = [error_type(f'isolate acquisition failed on attempt {index + 1}') for index in range(attempts)]
+    get = Mock(side_effect=errors)
+    monkeypatch.setattr(manager, 'get', get)
+
+    pool = manager.get_pool(size=1, reuse=True, state=b'snapshot', infrastructure_retries=2)
+    try:
+        future = pool.run('command')
+    finally:
+        pool.kill()
+
+    assert future.done
+    assert future.exception is errors[-1]
+    assert future.results == []
+    assert get.call_args_list == [call(b'snapshot')] * attempts
+
+
 def test_chain_restarts_on_a_new_isolate_after_infrastructure_failure(monkeypatch):
     """Repeat preparation and execution on one fresh isolate after losing the first."""
     manager = LocalManager('.', None)

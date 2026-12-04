@@ -8,7 +8,7 @@ class ThrongError(Exception):
     ...  # pragma: no cover
 
 
-class IsolateIsDestroyedError(ThrongError):
+class InfrastructureError(ThrongError):
     """
     An exception applies to situations where an isolate was previously created but was damaged or destroyed prematurely due to infrastructure issues.
 

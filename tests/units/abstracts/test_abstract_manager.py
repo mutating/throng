@@ -16,9 +16,9 @@ from throng.errors import (
     ArgumentsRedefinitionError,
     CannotCancelNonExistingIsolateError,
     CannotInstallDependencyError,
+    InfrastructureError,
     InterruptedChainError,
     InterruptedInstallationError,
-    IsolateIsDestroyedError,
     NotSuccessfulRunError,
     NotSupportedCommandError,
     PreparationCommandFailedError,
@@ -1175,7 +1175,7 @@ def test_closed_execution_preserves_result_when_cleanup_fails(monkeypatch, metho
     expected = completed if method == 'run' else [completed for _ in commands]
     execute = getattr(isolate, method)
     execute.return_value = expected
-    error = IsolateIsDestroyedError('worker lost during cleanup')
+    error = InfrastructureError('worker lost during cleanup')
     isolate.kill.side_effect = error
     get = Mock(return_value=isolate)
     monkeypatch.setattr(manager, 'get', get)
@@ -1193,7 +1193,7 @@ def test_pooled_run_preserves_result_when_cleanup_fails(monkeypatch):
     isolate = Mock(spec=AbstractIsolate)
     completed = SimpleRunResult(True)
     isolate.run.return_value = completed
-    error = IsolateIsDestroyedError('worker lost during cleanup')
+    error = InfrastructureError('worker lost during cleanup')
     isolate.kill.side_effect = error
     get = Mock(return_value=isolate)
     monkeypatch.setattr(manager, 'get', get)
@@ -1215,7 +1215,7 @@ def test_pooled_run_preserves_result_when_cleanup_fails(monkeypatch):
 def test_pool_kill_attempts_all_cleanup_and_reports_errors(monkeypatch):
     """Attempt every cleanup and report failures according to the Python version."""
     pool = LocalManager('.', None).get_pool(size=3, reuse=True)
-    first_error = IsolateIsDestroyedError('first cleanup failed')
+    first_error = InfrastructureError('first cleanup failed')
     second_error = OSError('second cleanup failed')
     resets = [
         Mock(side_effect=first_error),
@@ -1231,7 +1231,7 @@ def test_pool_kill_attempts_all_cleanup_and_reports_errors(monkeypatch):
 
         assert grouped.value.exceptions == (first_error, second_error)
     else:
-        with pytest.raises(IsolateIsDestroyedError) as caught:
+        with pytest.raises(InfrastructureError) as caught:
             pool.kill()
 
         assert caught.value is first_error
@@ -1283,7 +1283,7 @@ def test_pool_retries_isolate_acquisition(monkeypatch, series, method, commands)
     expected = [completed for _ in commands]
     isolate.run.return_value = completed
     isolate.chain.return_value = expected
-    get = Mock(side_effect=[IsolateIsDestroyedError('worker lost during acquisition'), isolate])
+    get = Mock(side_effect=[InfrastructureError('worker lost during acquisition'), isolate])
     monkeypatch.setattr(manager, 'get', get)
 
     pool = manager.get_pool(size=1, reuse=True, state=b'snapshot', infrastructure_retries=1)
@@ -1300,7 +1300,7 @@ def test_pool_retries_isolate_acquisition(monkeypatch, series, method, commands)
     isolate.kill.assert_called_once_with()
 
 
-@pytest.mark.parametrize(('error_type', 'attempts'), [(IsolateIsDestroyedError, 3), (OSError, 1)])
+@pytest.mark.parametrize(('error_type', 'attempts'), [(InfrastructureError, 3), (OSError, 1)])
 def test_pool_reports_isolate_acquisition_failure(monkeypatch, error_type, attempts):
     """Retry only infrastructure failures and preserve the final acquisition error."""
     manager = LocalManager('.', None)
@@ -1326,7 +1326,7 @@ def test_chain_restarts_on_a_new_isolate_after_infrastructure_failure(monkeypatc
     first, second = Mock(spec=AbstractIsolate), Mock(spec=AbstractIsolate)
     first.chain = MethodType(AbstractIsolate.chain, first)
     second.chain = MethodType(AbstractIsolate.chain, second)
-    first.run.side_effect = [SimpleRunResult(True), IsolateIsDestroyedError('worker lost during execution')]
+    first.run.side_effect = [SimpleRunResult(True), InfrastructureError('worker lost during execution')]
     expected = [SimpleRunResult(True), SimpleRunResult(True, 0, 'completed')]
     second.run.side_effect = expected
     get = Mock(side_effect=[first, second])
@@ -1349,13 +1349,13 @@ def test_chain_propagates_the_last_infrastructure_error(monkeypatch, infrastruct
     manager = LocalManager('.', None)
     attempts = infrastructure_retries + 1
     isolates = [Mock(spec=AbstractIsolate) for _ in range(attempts)]
-    errors = [IsolateIsDestroyedError(f'worker lost on attempt {index}') for index in range(attempts)]
+    errors = [InfrastructureError(f'worker lost on attempt {index}') for index in range(attempts)]
     get = Mock(side_effect=isolates)
     monkeypatch.setattr(manager, 'get', get)
     for isolate, error in zip(isolates, errors):
         isolate.chain.side_effect = error
 
-    with pytest.raises(IsolateIsDestroyedError) as caught:
+    with pytest.raises(InfrastructureError) as caught:
         manager.chain('command', infrastructure_retries=infrastructure_retries)
 
     assert caught.value is errors[-1]

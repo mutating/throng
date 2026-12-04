@@ -11,8 +11,8 @@ from throng.abstracts.results import RunResultProtocol
 from throng.errors import (
     ArgumentsRedefinitionError,
     CannotCancelNonExistingIsolateError,
+    InfrastructureError,
     InterruptedInstallationError,
-    IsolateIsDestroyedError,
     PreparationCommandFailedError,
 )
 
@@ -77,7 +77,7 @@ class AbstractManager(ABC):
             try:
                 with self.scope(token=token, state=state) as runner:
                     result = runner.run(command, token=token, exception=exception)
-            except IsolateIsDestroyedError:
+            except InfrastructureError:
                 if result is not None:
                     return result
                 if remaining_retries < 1:
@@ -97,7 +97,7 @@ class AbstractManager(ABC):
             try:
                 with self.scope(token=token, state=state) as runner:
                     results = runner.chain(*commands, token=token, exception=exception)
-            except IsolateIsDestroyedError:
+            except InfrastructureError:
                 if results is not None:
                     return results
                 if remaining_retries < 1:

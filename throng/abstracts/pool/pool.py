@@ -10,7 +10,7 @@ from throng.abstracts.pool.lazy_runner_creator import LazyCommandRunnerCreator
 from throng.abstracts.pool.runner_protocol import CommandRunnerProtocol
 from throng.errors import (
     CannotKillAgainError,
-    IsolateIsDestroyedError,
+    InfrastructureError,
     IsolatePoolKilledError,
 )
 
@@ -71,7 +71,7 @@ class IsolatePool:
                             task.results.extend(runner.chain(*series))
                         break
 
-                    except IsolateIsDestroyedError:
+                    except InfrastructureError:
                         runner_creator.reset()
                         if remaining_retries < 1:
                             raise

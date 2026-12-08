@@ -4,6 +4,7 @@ from shlex import join as shell_join
 
 import pytest
 from cantok import SimpleToken
+from full_match import match
 
 from throng.abstracts.pool.proxy_manager import ProxyManagerWithState
 from throng.extensions.directories.manager import DirectoriesManager
@@ -78,3 +79,12 @@ def test_proxy_scope_delegates_to_wrapped_manager(monkeypatch, tmp_path, state):
     assert closed == [isolate]
     if state is None:
         assert not isolate.path.exists()
+
+
+def test_proxy_get_hook_rejects_direct_use(tmp_path):
+    """Fail explicitly if the proxy's unused creation hook is called directly."""
+    manager = LocalManager(tmp_path, None)
+    proxy = ProxyManagerWithState(manager, b'saved')
+
+    with pytest.raises(NotImplementedError, match=match('Use get() to create an isolate through the proxy manager.')):
+        proxy._get(b'saved')

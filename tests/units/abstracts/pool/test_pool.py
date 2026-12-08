@@ -588,8 +588,8 @@ def test_pool_runs_parallel_jobs_with_expected_reuse(monkeypatch, tmp_path, reus
     an installation marker locally so the real install path needs no package index.
     """
     python = Path(sys.executable).as_posix()
-    prepare = shell_join([python, '-c', "with open('setup', 'a') as log: log.write('prepared\\n')"])
-    install = shell_join([python, '-c', "with open('setup', 'a') as log: log.write('installed\\n')"])
+    prepare = shell_join([python, '-c', "with open('setup', 'a') as log: print('prepared', file=log)"])
+    install = shell_join([python, '-c', "with open('setup', 'a') as log: print('installed', file=log)"])
     labels = ('first', 'second', 'third', 'fourth')
     commands = {shell_join([python, '-c', f'print({label!r})']): label for label in labels}
     started = {label: Event() for label in labels}
@@ -803,7 +803,7 @@ def test_pool_rechecks_queue_after_empty(monkeypatch, tmp_path, shutdown):
     """Run a real command after a delayed Empty, including while shutdown drains the queue."""
     command = shell_join([
         Path(sys.executable).as_posix(), '-c',
-        "from pathlib import Path; p = Path('executions'); p.write_text((p.read_text() if p.exists() else '') + 'run\\n'); print('completed')",
+        "from pathlib import Path; p = Path('executions'); p.write_text((p.read_text() if p.exists() else '') + 'run' + chr(10)); print('completed')",
     ])
     manager = LocalManager(tmp_path, None)
     pool = manager.get_pool(size=1, reuse=True)
@@ -934,7 +934,7 @@ def test_pool_accepts_job_atomically_with_shutdown(monkeypatch, tmp_path):
     """Enqueue the returned future under the admission lock before shutdown drains it."""
     command = shell_join([
         Path(sys.executable).as_posix(), '-c',
-        "from pathlib import Path; p = Path('executions'); p.write_text((p.read_text() if p.exists() else '') + 'run\\n'); print('completed')",
+        "from pathlib import Path; p = Path('executions'); p.write_text((p.read_text() if p.exists() else '') + 'run' + chr(10)); print('completed')",
     ])
     manager = LocalManager(tmp_path, None)
     pool = manager.get_pool(size=1, reuse=True)

@@ -21,7 +21,7 @@ class IsolatePool:
             raise ValueError(f'infrastructure_retries must be at least 1 for an isolate pool, got {infrastructure_retries!r}.')
 
         self.manager = manager
-        self.queue = Queue()
+        self.queue: Queue[Future] = Queue()
         self.killed = False
         self.infrastructure_retries = infrastructure_retries
         self.lock = Lock()

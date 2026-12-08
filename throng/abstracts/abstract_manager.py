@@ -1,7 +1,7 @@
 from abc import ABC, abstractmethod
 from pathlib import Path
 from types import TracebackType
-from typing import List, Optional, Type, Union
+from typing import TYPE_CHECKING, List, Optional, Type, Union
 
 from cantok import AbstractToken, DefaultToken
 from printo import describe_call, not_none
@@ -11,29 +11,36 @@ from throng.abstracts.results import RunResultProtocol
 from throng.errors import (
     ArgumentsRedefinitionError,
     CannotCancelNonExistingIsolateError,
+    InfrastructureError,
     InterruptedInstallationError,
     PreparationCommandFailedError,
 )
+
+if TYPE_CHECKING:
+    from throng.abstracts.pool.pool import IsolatePool  # pragma: no cover
 
 
 class ContextIsolateManager:
     manager: 'AbstractManager'
     isolate: Optional[AbstractIsolate]
     token: Optional[AbstractToken]
+    state: Optional[bytes]
 
     def __init__(self, manager: 'AbstractManager') -> None:
         self.manager = manager
         self.isolate = None
         self.token = None
+        self.state = None
 
-    def __call__(self, token: AbstractToken = DefaultToken()) -> 'ContextIsolateManager':  # noqa: B008
-        if self.token is not None:
-            raise ArgumentsRedefinitionError('The token was already defined earlier.')
+    def __call__(self, token: AbstractToken = DefaultToken(), state: Optional[bytes] = None) -> 'ContextIsolateManager':  # noqa: B008
+        if self.token is not None or self.state is not None:
+            raise ArgumentsRedefinitionError('The token or the state were already defined earlier.')
         self.token = token
+        self.state = state
         return self
 
     def __enter__(self) -> AbstractIsolate:
-        state = self.manager.read()
+        state = self.state if self.state is not None else self.manager.read()
         if self.token is None:
             self.isolate = self.manager.get(state)
         else:
@@ -62,13 +69,45 @@ class AbstractManager(ABC):
     def scope(self) -> ContextIsolateManager:
         return ContextIsolateManager(self)
 
-    def run(self, command: str, token: AbstractToken = DefaultToken(), exception: Union[bool, BaseException, Type[BaseException]] = False) -> RunResultProtocol:  # noqa: B008
-        with self.scope(token=token) as runner:
-            return runner.run(command, token=token, exception=exception)
+    def run(self, command: str, token: AbstractToken = DefaultToken(), exception: Union[bool, BaseException, Type[BaseException]] = False, infrastructure_retries: int = 3, state: Optional[bytes] = None) -> RunResultProtocol:  # noqa: B008
+        if infrastructure_retries < 0:
+            raise ValueError(f'infrastructure_retries must be non-negative, got {infrastructure_retries!r}.')
 
-    def chain(self, *commands: str, token: AbstractToken = DefaultToken(), exception: Union[bool, BaseException, Type[BaseException]] = False) -> List[RunResultProtocol]:  # noqa: B008
-        with self.scope(token=token) as runner:
-            return runner.chain(*commands, token=token, exception=exception)
+        remaining_retries = infrastructure_retries
+
+        while True:
+            result: Optional[RunResultProtocol] = None
+            try:
+                with self.scope(token=token, state=state) as runner:
+                    result = runner.run(command, token=token, exception=exception)
+            except InfrastructureError:
+                if result is not None:
+                    return result
+                if remaining_retries < 1:
+                    raise
+                remaining_retries -= 1
+            else:
+                return result
+
+    def chain(self, *commands: str, token: AbstractToken = DefaultToken(), exception: Union[bool, BaseException, Type[BaseException]] = False, infrastructure_retries: int = 3, state: Optional[bytes] = None) -> List[RunResultProtocol]:  # noqa: B008
+        if infrastructure_retries < 0:
+            raise ValueError(f'infrastructure_retries must be non-negative, got {infrastructure_retries!r}.')
+
+        remaining_retries = infrastructure_retries
+
+        while True:
+            results: Optional[List[RunResultProtocol]] = None
+            try:
+                with self.scope(token=token, state=state) as runner:
+                    results = runner.chain(*commands, token=token, exception=exception)
+            except InfrastructureError:
+                if results is not None:
+                    return results
+                if remaining_retries < 1:
+                    raise
+                remaining_retries -= 1
+            else:
+                return results
 
     def get(self, state: bytes, token: AbstractToken = DefaultToken()) -> AbstractIsolate:  # noqa: B008
         isolate = self._get(state, token=token)
@@ -80,7 +119,7 @@ class AbstractManager(ABC):
                 isolate.kill()
                 if not isinstance(e, Exception):
                     raise
-                raise InterruptedInstallationError(str(e)) from e
+                raise InterruptedInstallationError(str(e) or 'Failed to install packages in the isolate.') from e
 
         if self.prepare:
             try:
@@ -89,9 +128,20 @@ class AbstractManager(ABC):
                 isolate.kill()
                 if not isinstance(e, Exception):
                     raise
-                raise PreparationCommandFailedError from e
+                raise PreparationCommandFailedError('Failed to execute the isolate preparation commands.') from e
 
         return isolate
+
+    def get_pool(self, *, size: int, reuse: bool, state: Optional[bytes] = None, infrastructure_retries: int = 3) -> 'IsolatePool':
+        from throng.abstracts.pool.pool import IsolatePool  # noqa: PLC0415
+
+        return IsolatePool(
+            manager=self,
+            size=size,
+            reuse=reuse,
+            state=state,
+            infrastructure_retries=infrastructure_retries,
+        )
 
     @abstractmethod
     def _get(self, state: bytes, token: AbstractToken = DefaultToken()) -> AbstractIsolate:  # noqa: B008

@@ -5,8 +5,11 @@ from throng.errors import (
     ArgumentsRedefinitionError,
     CannotCancelNonExistingIsolateError,
     CannotInstallDependencyError,
+    CannotKillAgainError,
+    InfrastructureError,
     InterruptedChainError,
     InterruptedInstallationError,
+    IsolatePoolKilledError,
     NotSuccessfulRunError,
     NotSupportedCommandError,
     PreparationCommandFailedError,
@@ -15,21 +18,24 @@ from throng.errors import (
 
 
 @pytest.mark.parametrize(
-    'error_type',
+    ('error_type', 'runtime_error'),
     [
-        ArgumentsRedefinitionError,
-        CannotCancelNonExistingIsolateError,
-        CannotInstallDependencyError,
-        InterruptedChainError,
-        InterruptedInstallationError,
-        NotSuccessfulRunError,
-        NotSupportedCommandError,
-        PreparationCommandFailedError,
+        (ArgumentsRedefinitionError, True),
+        (CannotCancelNonExistingIsolateError, True),
+        (CannotInstallDependencyError, True),
+        (CannotKillAgainError, True),
+        (InfrastructureError, False),
+        (InterruptedChainError, True),
+        (InterruptedInstallationError, True),
+        (IsolatePoolKilledError, False),
+        (NotSuccessfulRunError, True),
+        (NotSupportedCommandError, True),
+        (PreparationCommandFailedError, True),
     ],
 )
-def test_library_errors_specialize_runtime_error(error_type):
-    """Let callers handle throng failures specifically or as general runtime errors."""
-    assert issubclass(error_type, RuntimeError)
+def test_library_errors_have_expected_bases(error_type, runtime_error):
+    """Keep each error catchable as ThrongError and preserve its RuntimeError classification."""
+    assert issubclass(error_type, RuntimeError) is runtime_error
     assert issubclass(error_type, ThrongError)
     assert error_type is not RuntimeError
 

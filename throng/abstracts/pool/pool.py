@@ -1,0 +1,141 @@
+import sys
+from queue import Empty, Queue
+from threading import Event, Lock, Thread
+from typing import List, Optional, Union
+
+from throng.abstracts.abstract_manager import AbstractManager
+from throng.abstracts.pool.future import Future
+from throng.abstracts.pool.lazy_runner_creator import LazyCommandRunnerCreator
+from throng.abstracts.pool.runner_protocol import CommandRunnerProtocol
+from throng.errors import (
+    CannotKillAgainError,
+    InfrastructureError,
+    IsolatePoolKilledError,
+)
+
+
+class IsolatePool:
+    def __init__(self, manager: 'AbstractManager', size: int, reuse: bool, state: Optional[bytes], infrastructure_retries: int) -> None:
+        if size <= 0:
+            raise ValueError(f'Isolate pool size must be at least 1, got {size!r}.')
+        if infrastructure_retries <= 0:
+            raise ValueError(f'infrastructure_retries must be at least 1 for an isolate pool, got {infrastructure_retries!r}.')
+
+        self.manager = manager
+        self.queue: Queue[Future] = Queue()
+        self.killed = False
+        self.infrastructure_retries = infrastructure_retries
+        self.lock = Lock()
+
+        self.threads = []
+        self.worker_finished: List[Event] = []
+        self._isolate_closing_errors: List[Optional[Exception]] = [None] * size
+        self.state = state if state is not None else self.manager.read()
+        self.creators: List[LazyCommandRunnerCreator] = []
+
+        for worker_index in range(size):
+            runner_creator = LazyCommandRunnerCreator(manager, self.state, reuse)
+            self.creators.append(runner_creator)
+            finished = Event()
+            thread = Thread(target=self.work, args=(runner_creator, finished, worker_index))
+            thread.start()
+            self.threads.append(thread)
+            self.worker_finished.append(finished)
+
+    def run(self, series: Union[str, List[str]]) -> Future:
+        with self.lock:
+            if self.killed:
+                raise IsolatePoolKilledError('Cannot submit commands after isolate pool shutdown has started.')
+            if not series:
+                raise ValueError('Expected a non-empty command string or a non-empty list of commands.')
+
+            future = Future(list(series) if isinstance(series, list) else series, [])
+            self.queue.put(future)
+            return future
+
+    def work(self, runner_creator: LazyCommandRunnerCreator, finished: Event, worker_index: int) -> None:
+        try:
+            while True:
+                try:
+                    task: Future = self.queue.get(timeout=0.1)
+                except Empty:
+                    with self.lock:
+                        should_stop = self.killed and self.queue.empty()
+
+                    if should_stop:
+                        break
+
+                    continue
+
+                try:
+                    series = task.series
+                    remaining_retries = self.infrastructure_retries
+                    while True:
+                        try:
+                            runner: CommandRunnerProtocol = runner_creator.get_runner()
+
+                            if isinstance(series, str):
+                                task.results.append(runner.run(series))
+                            else:
+                                task.results.extend(runner.chain(*series))
+                            break
+
+                        except InfrastructureError:
+                            reset_error = runner_creator.reset()
+                            if reset_error is not None:
+                                task.exception = reset_error
+                                break
+                            if remaining_retries < 1:
+                                raise
+                            remaining_retries -= 1
+
+                except BaseException as e:  # noqa: BLE001
+                    task.exception = e
+
+                finally:
+                    task.done = True
+                    self.queue.task_done()
+
+            self._isolate_closing_errors[worker_index] = runner_creator.reset()
+        finally:
+            finished.set()
+
+    def kill(self) -> None:
+        interrupted: Optional[KeyboardInterrupt] = None
+        with self.lock:
+            if self.killed:
+                raise CannotKillAgainError('Shutdown has already been requested for this isolate pool.')
+            self.killed = True
+
+        while True:
+            try:
+                self.queue.join()
+
+                # An interrupted join can mark a running thread as stopped on CPython 3.11.
+                for finished in self.worker_finished:
+                    finished.wait()
+
+                for thread in self.threads:
+                    thread.join()
+                break  # pragma: no cover (Windows and <py310)
+
+            except KeyboardInterrupt as error:
+                if interrupted is None:
+                    interrupted = error
+
+        isolate_closing_errors = [error for error in self._isolate_closing_errors if error is not None]
+        self._isolate_closing_errors.clear()
+
+        cleanup_error: Optional[Exception] = None
+        if isolate_closing_errors:
+            if sys.version_info >= (3, 11):  # pragma: no cover (<py311)
+                cleanup_error = ExceptionGroup('Failed to clean up pool isolates.', isolate_closing_errors)
+            else:
+                cleanup_error = isolate_closing_errors[0]  # pragma: no cover (>=py311)
+
+        if interrupted is not None:
+            if cleanup_error is not None:
+                raise interrupted from cleanup_error
+            raise interrupted
+        if cleanup_error is not None:
+            raise cleanup_error

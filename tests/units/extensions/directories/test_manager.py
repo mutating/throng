@@ -5,6 +5,7 @@ from unittest.mock import Mock, call
 
 import pytest
 from cantok import DefaultToken, SimpleToken
+from full_match import match
 
 from throng.abstracts.results import SimpleRunResult
 from throng.errors import NotSuccessfulRunError, PreparationCommandFailedError
@@ -290,7 +291,10 @@ def test_failed_preparation_immediately_destroys_allocated_directory(tmp_path, m
     manager = DirectoriesManager(tmp_path, prepare=['first', 'bad', 'last'])
     expected_type = type(error) if failure in ('interrupt', 'exit') else PreparationCommandFailedError
     try:
-        with pytest.raises(expected_type) as caught:
+        with pytest.raises(
+            expected_type,
+            match=match('Failed to execute the isolate preparation commands.') if expected_type is PreparationCommandFailedError else None,
+        ) as caught:
             manager.get(b'snapshot')
 
         constructor.assert_called_once_with(b'snapshot', None)

@@ -118,6 +118,7 @@ class IsolatePool:
                 for thread in self.threads:
                     thread.join()
                 break
+
             except KeyboardInterrupt as error:
                 if interrupted is None:
                     interrupted = error

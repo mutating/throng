@@ -68,7 +68,7 @@ class AbstractManager(ABC):
 
     def run(self, command: str, token: AbstractToken = DefaultToken(), exception: Union[bool, BaseException, Type[BaseException]] = False, infrastructure_retries: int = 3, state: Optional[bytes] = None) -> RunResultProtocol:  # noqa: B008
         if infrastructure_retries < 0:
-            raise ValueError
+            raise ValueError(f'infrastructure_retries must be non-negative, got {infrastructure_retries!r}.')
 
         remaining_retries = infrastructure_retries
 
@@ -88,7 +88,7 @@ class AbstractManager(ABC):
 
     def chain(self, *commands: str, token: AbstractToken = DefaultToken(), exception: Union[bool, BaseException, Type[BaseException]] = False, infrastructure_retries: int = 3, state: Optional[bytes] = None) -> List[RunResultProtocol]:  # noqa: B008
         if infrastructure_retries < 0:
-            raise ValueError
+            raise ValueError(f'infrastructure_retries must be non-negative, got {infrastructure_retries!r}.')
 
         remaining_retries = infrastructure_retries
 
@@ -116,7 +116,7 @@ class AbstractManager(ABC):
                 isolate.kill()
                 if not isinstance(e, Exception):
                     raise
-                raise InterruptedInstallationError(str(e)) from e
+                raise InterruptedInstallationError(str(e) or 'Failed to install packages in the isolate.') from e
 
         if self.prepare:
             try:
@@ -125,7 +125,7 @@ class AbstractManager(ABC):
                 isolate.kill()
                 if not isinstance(e, Exception):
                     raise
-                raise PreparationCommandFailedError from e
+                raise PreparationCommandFailedError('Failed to execute the isolate preparation commands.') from e
 
         return isolate
 

@@ -6,6 +6,7 @@ from uuid import uuid4
 
 import pytest
 from cantok import DefaultToken, SimpleToken
+from full_match import match
 
 from throng import directories, local, throng
 from throng.abstracts.abstract_isolate import AbstractIsolate
@@ -199,7 +200,7 @@ def test_external_plugin_inherits_preparation_and_execution(tmp_path, selection,
         assert manager.path == tmp_path
         assert manager.exclude == ['*.tmp']
         if setting == 'failed':
-            expectation = pytest.raises(PreparationCommandFailedError)
+            expectation = pytest.raises(PreparationCommandFailedError, match=match('Failed to execute the isolate preparation commands.'))
             if operation == 'get':
                 with expectation as caught:
                     manager.get(manager.read())

@@ -1,3 +1,4 @@
+import re
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
@@ -8,6 +9,7 @@ from unittest.mock import MagicMock, Mock, call
 
 import pytest
 from cantok import ConditionToken, DefaultToken, SimpleToken
+from full_match import match
 
 from throng.abstracts.abstract_isolate import AbstractIsolate
 from throng.abstracts.abstract_manager import AbstractManager, ContextIsolateManager
@@ -16,15 +18,22 @@ from throng.errors import (
     ArgumentsRedefinitionError,
     CannotCancelNonExistingIsolateError,
     CannotInstallDependencyError,
+    CannotKillAgainError,
     InfrastructureError,
     InterruptedChainError,
     InterruptedInstallationError,
+    IsolatePoolKilledError,
     NotSuccessfulRunError,
     NotSupportedCommandError,
     PreparationCommandFailedError,
 )
 from throng.extensions.directories.manager import DirectoriesManager
 from throng.extensions.local.manager import LocalManager
+
+INSTALLATION_FAILURE_MESSAGE = 'Failed to install packages in the isolate.'
+PREPARATION_FAILURE_MESSAGE = 'Failed to execute the isolate preparation commands.'
+POOL_SUBMISSION_REJECTED_MESSAGE = 'Cannot submit commands after isolate pool shutdown has started.'
+POOL_SHUTDOWN_ALREADY_REQUESTED_MESSAGE = 'Shutdown has already been requested for this isolate pool.'
 
 
 @pytest.mark.parametrize('form', ['omitted', 'none', 'empty'])
@@ -108,6 +117,7 @@ def test_get_skips_installation_without_packages(packages):
     assert isolate.mock_calls == [call.chain('setup', exception=True, token=token)]
 
 
+@pytest.mark.parametrize('message', ['installation failed', ''])
 @pytest.mark.parametrize(
     'error_type',
     [
@@ -120,24 +130,24 @@ def test_get_skips_installation_without_packages(packages):
         BaseException,
     ],
 )
-def test_get_failed_installation_cleans_up_before_preparation(error_type):
+def test_get_failed_installation_cleans_up_before_preparation(error_type, message):
     """Destroy the isolate on install failure while retaining the original cause."""
     isolate = Mock(spec=AbstractIsolate)
     manager = Mock(spec=AbstractManager, packages=['first', 'second'], prepare=['never'])
     manager._get.return_value = isolate
-    original = error_type('installation failed')
+    original = error_type(message)
     isolate.install.side_effect = original
     token = SimpleToken()
     expected_type = InterruptedInstallationError if issubclass(error_type, Exception) else error_type
+    expected_message = INSTALLATION_FAILURE_MESSAGE if isinstance(original, Exception) and not message else message
 
-    with pytest.raises(expected_type) as caught:
+    with pytest.raises(expected_type, match=match(expected_message)) as caught:
         AbstractManager.get(manager, b'snapshot', token=token)
 
     manager._get.assert_called_once_with(b'snapshot', token=token)
     assert isolate.mock_calls == [call.install('first', 'second', token=token), call.kill()]
     if isinstance(original, Exception):
         assert caught.value.__cause__ is original
-        assert str(caught.value) == str(original)
     else:
         assert caught.value is original
 
@@ -214,7 +224,7 @@ def test_get_cancellation_during_preparation_stops_and_cleans_up(completed_befor
 
     isolate._run.side_effect = execute
 
-    with pytest.raises(PreparationCommandFailedError) as caught:
+    with pytest.raises(PreparationCommandFailedError, match=match(PREPARATION_FAILURE_MESSAGE)) as caught:
         AbstractManager.get(manager, b'snapshot', token=token)
 
     manager._get.assert_called_once_with(b'snapshot', token=token)
@@ -241,7 +251,7 @@ def test_get_skips_preparation_when_creation_hook_cancels_token():
 
     manager._get.side_effect = create
 
-    with pytest.raises(PreparationCommandFailedError) as caught:
+    with pytest.raises(PreparationCommandFailedError, match=match(PREPARATION_FAILURE_MESSAGE)) as caught:
         AbstractManager.get(manager, b'snapshot', token=token)
 
     manager._get.assert_called_once_with(b'snapshot', token=token)
@@ -262,7 +272,7 @@ def test_failed_preparation_keeps_explicit_token_and_result_through_cleanup():
     manager = Mock(spec=AbstractManager, packages=None, prepare=['bad', 'unreachable'])
     manager._get.return_value = isolate
 
-    with pytest.raises(PreparationCommandFailedError) as caught:
+    with pytest.raises(PreparationCommandFailedError, match=match(PREPARATION_FAILURE_MESSAGE)) as caught:
         AbstractManager.get(manager, b'snapshot', token=token)
 
     manager._get.assert_called_once_with(b'snapshot', token=token)
@@ -346,7 +356,7 @@ def test_unsuccessful_preparation_stops_chain_then_cleans_up(failed_at, returnco
     ]
     isolate._run.side_effect = results
 
-    with pytest.raises(PreparationCommandFailedError) as caught:
+    with pytest.raises(PreparationCommandFailedError, match=match(PREPARATION_FAILURE_MESSAGE)) as caught:
         AbstractManager.get(manager, b'snapshot')
 
     token = isolate._run.call_args.kwargs['token']
@@ -384,7 +394,7 @@ def test_preparation_uses_success_instead_of_result_truthiness(success):
         assert AbstractManager.get(manager, b'snapshot') is isolate
         isolate.kill.assert_not_called()
     else:
-        with pytest.raises(PreparationCommandFailedError) as caught:
+        with pytest.raises(PreparationCommandFailedError, match=match(PREPARATION_FAILURE_MESSAGE)) as caught:
             AbstractManager.get(manager, b'snapshot')
         assert isinstance(caught.value.__cause__, NotSuccessfulRunError)
         assert caught.value.__cause__.result is result
@@ -405,7 +415,7 @@ def test_preparation_exception_stops_execution_and_preserves_cause(position, err
     original = error_type('execution failed')
     isolate._run.side_effect = [SimpleRunResult(True)] * position + [original]
 
-    with pytest.raises(PreparationCommandFailedError) as caught:
+    with pytest.raises(PreparationCommandFailedError, match=match(PREPARATION_FAILURE_MESSAGE)) as caught:
         AbstractManager.get(manager, b'snapshot')
 
     token = isolate._run.call_args.kwargs['token']
@@ -452,7 +462,7 @@ def test_custom_chain_failure_preserves_result_without_reexecuting_commands():
     original = NotSuccessfulRunError('plugin failed', result)
     isolate.chain.side_effect = original
 
-    with pytest.raises(PreparationCommandFailedError) as caught:
+    with pytest.raises(PreparationCommandFailedError, match=match(PREPARATION_FAILURE_MESSAGE)) as caught:
         AbstractManager.get(manager, b'snapshot')
 
     assert caught.value.__cause__ is original
@@ -472,7 +482,7 @@ def test_custom_chain_exception_is_wrapped_with_its_original_diagnostics():
     original.__cause__ = NotSuccessfulRunError('executor failed', result)
     isolate.chain.side_effect = original
 
-    with pytest.raises(PreparationCommandFailedError) as caught:
+    with pytest.raises(PreparationCommandFailedError, match=match(PREPARATION_FAILURE_MESSAGE)) as caught:
         AbstractManager.get(manager, b'snapshot')
 
     assert caught.value is not original
@@ -524,7 +534,7 @@ def test_preparation_failures_do_not_share_diagnostics_with_other_isolates(failu
         isolate._run.return_value = SimpleRunResult(False)
         if failure == 'exception':
             isolate._run.side_effect = RuntimeError('execution failed')
-        with pytest.raises(PreparationCommandFailedError) as caught:
+        with pytest.raises(PreparationCommandFailedError, match=match(PREPARATION_FAILURE_MESSAGE)) as caught:
             AbstractManager.get(manager, b'snapshot')
         errors.append(caught.value)
 
@@ -1187,6 +1197,109 @@ def test_closed_execution_preserves_result_when_cleanup_fails(monkeypatch, metho
     isolate.kill.assert_called_once_with()
 
 
+@pytest.mark.parametrize(('method', 'commands'), [('run', ('command',)), ('chain', ()), ('chain', ('first', 'second'))])
+def test_manager_rejects_negative_infrastructure_retries(method, commands):
+    """Validate the retry count before running a command or chain."""
+    manager = Mock(spec=AbstractManager)
+    with pytest.raises(ValueError, match=match('infrastructure_retries must be non-negative, got -1.')):
+        getattr(AbstractManager, method)(manager, *commands, infrastructure_retries=-1)
+    assert manager.mock_calls == []
+
+
+@pytest.mark.parametrize('size', [0, -1])
+@pytest.mark.parametrize('reuse', [False, True])
+def test_get_pool_rejects_nonpositive_size(size, reuse):
+    manager = LocalManager('.', None)
+    with pytest.raises(ValueError, match=match(f'Isolate pool size must be at least 1, got {size}.')):
+        manager.get_pool(size=size, reuse=reuse)
+
+
+@pytest.mark.parametrize('infrastructure_retries', [0, -1])
+@pytest.mark.parametrize('reuse', [False, True])
+def test_get_pool_rejects_nonpositive_infrastructure_retries(infrastructure_retries, reuse):
+    manager = LocalManager('.', None)
+    message = f'infrastructure_retries must be at least 1 for an isolate pool, got {infrastructure_retries}.'
+    with pytest.raises(ValueError, match=match(message)):
+        manager.get_pool(size=1, reuse=reuse, infrastructure_retries=infrastructure_retries)
+
+
+@pytest.mark.parametrize('series', ['', []])
+@pytest.mark.parametrize('reuse', [False, True])
+def test_pool_rejects_empty_series(series, reuse):
+    pool = LocalManager('.', None).get_pool(size=1, reuse=reuse)
+    try:
+        with pytest.raises(ValueError, match=match('Expected a non-empty command string or a non-empty list of commands.')):
+            pool.run(series)
+    finally:
+        pool.kill()
+
+
+@pytest.mark.parametrize('series', ['command', ['first', 'second']])
+@pytest.mark.parametrize('reuse', [False, True])
+def test_pool_rejects_requests_during_and_after_shutdown(monkeypatch, series, reuse):
+    """Report the same shutdown errors while the first kill is pending and after it returns."""
+    pool = LocalManager('.', None).get_pool(size=1, reuse=reuse)
+    entered, release = Event(), Event()
+    join_queue = pool.queue.join
+
+    def hold_shutdown():
+        entered.set()
+        assert release.wait(5)
+        join_queue()
+
+    def assert_rejects_requests():
+        with pytest.raises(IsolatePoolKilledError, match=match(POOL_SUBMISSION_REJECTED_MESSAGE)):
+            pool.run(series)
+        with pytest.raises(CannotKillAgainError, match=match(POOL_SHUTDOWN_ALREADY_REQUESTED_MESSAGE)):
+            pool.kill()
+
+    monkeypatch.setattr(pool.queue, 'join', hold_shutdown)
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        shutdown = executor.submit(pool.kill)
+        try:
+            assert entered.wait(5)
+            assert_rejects_requests()
+        finally:
+            release.set()
+        shutdown.result(timeout=5)
+
+    assert_rejects_requests()
+
+
+@pytest.mark.parametrize('setting', ['packages', 'prepare'])
+@pytest.mark.parametrize('cause_message', ['', 'setup failed [plugin].'])
+@pytest.mark.parametrize('series', ['command', ['first', 'second']])
+@pytest.mark.parametrize('reuse', [False, True])
+def test_pool_reports_setup_failure_message(monkeypatch, setting, cause_message, series, reuse):
+    """Preserve the setup error message and cause when the task fails before execution."""
+    manager = LocalManager('.', None, **{setting: ['setup']})
+    isolate = Mock(spec=AbstractIsolate)
+    cause = RuntimeError(cause_message)
+    if setting == 'packages':
+        isolate.install.side_effect = cause
+        error_type = InterruptedInstallationError
+        message = cause_message or INSTALLATION_FAILURE_MESSAGE
+    else:
+        isolate.chain.side_effect = cause
+        error_type = PreparationCommandFailedError
+        message = PREPARATION_FAILURE_MESSAGE
+    monkeypatch.setattr(manager, '_get', Mock(return_value=isolate))
+
+    pool = manager.get_pool(size=1, reuse=reuse)
+    try:
+        future = pool.run(series)
+    finally:
+        pool.kill()
+
+    assert future.done
+    assert future.results == []
+    assert isinstance(future.exception, error_type)
+    assert re.fullmatch(match(message), str(future.exception)) is not None
+    assert future.exception.__cause__ is cause
+    isolate.run.assert_not_called()
+    isolate.kill.assert_called_once_with()
+
+
 def test_pooled_run_preserves_result_when_cleanup_fails(monkeypatch):
     """Deliver the completed result to the future after running the command once."""
     manager = LocalManager('.', None)
@@ -1237,6 +1350,11 @@ def test_pool_kill_attempts_all_cleanup_and_reports_errors(monkeypatch):
     for isolate in isolates:
         isolate.kill.assert_called_once_with()
 
+    with pytest.raises(IsolatePoolKilledError, match=match(POOL_SUBMISSION_REJECTED_MESSAGE)):
+        pool.run('command')
+    with pytest.raises(CannotKillAgainError, match=match(POOL_SHUTDOWN_ALREADY_REQUESTED_MESSAGE)):
+        pool.kill()
+
 
 @pytest.mark.parametrize('wait_step', ['queue', 'cleanup', 'thread'])
 @pytest.mark.parametrize('cleanup_error_type', [None, OSError])
@@ -1283,6 +1401,11 @@ def test_pool_kill_defers_keyboard_interrupt(monkeypatch, wait_step, cleanup_err
         assert cause.exceptions == (error,)
     else:
         assert cause is error
+
+    with pytest.raises(IsolatePoolKilledError, match=match(POOL_SUBMISSION_REJECTED_MESSAGE)):
+        pool.run('command')
+    with pytest.raises(CannotKillAgainError, match=match(POOL_SHUTDOWN_ALREADY_REQUESTED_MESSAGE)):
+        pool.kill()
 
 
 def test_pool_reports_cleanup_error_during_retry(monkeypatch):

@@ -5,6 +5,7 @@ from unittest.mock import MagicMock, Mock, call
 
 import pytest
 from cantok import DefaultToken, SimpleToken
+from full_match import match
 
 from throng.abstracts.results import SimpleRunResult
 from throng.errors import NotSuccessfulRunError, PreparationCommandFailedError
@@ -332,7 +333,10 @@ def test_failed_preparation_releases_lock_before_cleanup(tmp_path, monkeypatch, 
     monkeypatch.setattr(isolate, 'kill', events.kill)
     expected_type = type(error) if failure in ('interrupt', 'exit') else PreparationCommandFailedError
 
-    with pytest.raises(expected_type) as caught:
+    with pytest.raises(
+        expected_type,
+        match=match('Failed to execute the isolate preparation commands.') if expected_type is PreparationCommandFailedError else None,
+    ) as caught:
         manager.get(b'ignored')
 
     constructor.assert_called_once_with(lock, tmp_path)

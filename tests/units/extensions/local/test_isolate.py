@@ -4,6 +4,7 @@ from unittest.mock import MagicMock, Mock, call
 
 import pytest
 from cantok import DefaultToken, SimpleToken
+from full_match import match
 
 from throng.abstracts.meta import Benchmarks, IsolateMeta, Resources
 from throng.abstracts.results import SimpleRunResult
@@ -275,12 +276,11 @@ def test_install_stops_when_token_is_cancelled(tmp_path, monkeypatch, cancel_bef
         run.side_effect = cancel_after_first
     monkeypatch.setattr(isolate, 'run', run)
 
-    with pytest.raises(InterruptedInstallationError) as caught:
+    skipped = 'first' if cancel_before_installation else 'second'
+    with pytest.raises(InterruptedInstallationError, match=match(f'The installation of package {skipped!r} has been cancelled.')):
         isolate.install('first', 'second', token=token)
 
     assert isolate.get_id() == isolate.meta.id == original_id
-    skipped = 'first' if cancel_before_installation else 'second'
-    assert repr(skipped) in str(caught.value)
     assert run.call_args_list == (
         [] if cancel_before_installation else [call('pip install first', token=token)]
     )

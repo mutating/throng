@@ -12,6 +12,7 @@ from unittest.mock import Mock
 
 import pytest
 from cantok import ConditionToken, DefaultToken, SimpleToken
+from full_match import match
 
 from throng import directories, throng
 from throng.abstracts.results import SimpleRunResult
@@ -23,6 +24,8 @@ from throng.errors import (
     PreparationCommandFailedError,
 )
 from throng.extensions.directories.errors import DirectoryDoesNotExistError
+
+PREPARATION_FAILURE_MESSAGE = 'Failed to execute the isolate preparation commands.'
 
 
 def run_python_command(source):
@@ -215,7 +218,7 @@ def test_failed_prepare_after_successful_package_install_cleans_up(
             return manager.get(manager.read())
         return manager.run('must not run')
 
-    with pytest.raises(PreparationCommandFailedError) as caught:
+    with pytest.raises(PreparationCommandFailedError, match=match(PREPARATION_FAILURE_MESSAGE)) as caught:
         invoke()
 
     assert commands == ['pip install package', 'fail setup']
@@ -315,12 +318,12 @@ def test_failed_package_stops_builtin_setup_and_keeps_pip_diagnostics(
 
     monkeypatch.setattr(module, 'run', execute)
     manager = throng(tmp_path, prepare=['must not prepare'], packages=['first', 'second', 'third'])[builtin_plugin_name]
+    failed_package = ['first', 'second'][failed_position]
 
-    with pytest.raises(InterruptedInstallationError) as caught:
+    with pytest.raises(InterruptedInstallationError, match=match(f'The installation of package {failed_package!r} failed.')) as caught:
         manager.get(manager.read(), token=token)
 
     assert commands == ['pip install first', 'pip install second'][:failed_position + 1]
-    assert repr(['first', 'second'][failed_position]) in str(caught.value)
     assert caught.value.__suppress_context__ is True
     cause = caught.value.__cause__
     assert isinstance(cause, CannotInstallDependencyError)
@@ -380,12 +383,11 @@ def test_cancelled_package_installation_cleans_up_builtin_isolate(  # noqa: PLR0
         else:
             getattr(manager, operation)('must not run', token=token)
 
-    with pytest.raises(InterruptedInstallationError) as caught:
+    skipped = 'second' if completed_before_cancellation else 'first'
+    with pytest.raises(InterruptedInstallationError, match=match(f'The installation of package {skipped!r} has been cancelled.')) as caught:
         invoke()
 
     assert commands == (['pip install first'] if completed_before_cancellation else [])
-    skipped = 'second' if completed_before_cancellation else 'first'
-    assert repr(skipped) in str(caught.value)
     assert isinstance(caught.value.__cause__, InterruptedInstallationError)
     assert len(created) == 1
     isolate, creation_token = created[0]
@@ -668,15 +670,19 @@ def test_closed_chain_setup_cancellation_ignores_user_exception_policy(  # noqa:
 
     monkeypatch.setattr(f'throng.extensions.{builtin_plugin_name}.isolate.run', execute)
     error_type = InterruptedInstallationError if stage == 'installation' else PreparationCommandFailedError
+    skipped = 'second' if completed_before_cancellation and stage != 'after_installation' else 'first'
+    message = (
+        f'The installation of package {skipped!r} has been cancelled.'
+        if stage == 'installation' else PREPARATION_FAILURE_MESSAGE
+    )
 
-    with pytest.raises(error_type) as caught:
+    with pytest.raises(error_type, match=match(message)) as caught:
         manager.chain(*commands, token=token, exception=exception)
 
     first_command = 'first' if stage == 'preparation' else 'pip install first'
     assert executions == ([first_command] if completed_before_cancellation else [])
     cause_type = InterruptedInstallationError if stage == 'installation' else InterruptedChainError
     assert isinstance(caught.value.__cause__, cause_type)
-    skipped = 'second' if completed_before_cancellation and stage != 'after_installation' else 'first'
     assert repr(skipped) in str(caught.value.__cause__)
     assert not token
     assert len(created) == 1
@@ -762,7 +768,8 @@ def test_empty_closed_chain_still_prepares_and_cleans_up(  # noqa: PLR0913
     setup_cancelled = cancelled and bool(expected_commands)
     error_type = InterruptedInstallationError if packages else PreparationCommandFailedError
     cause_type = InterruptedInstallationError if packages else InterruptedChainError
-    expectation = pytest.raises(error_type) if setup_cancelled else nullcontext()
+    message = "The installation of package 'package' has been cancelled." if packages else PREPARATION_FAILURE_MESSAGE
+    expectation = pytest.raises(error_type, match=match(message)) if setup_cancelled else nullcontext()
 
     with expectation as caught:
         results = manager.chain(token=token, exception=exception)
@@ -805,9 +812,15 @@ def test_closed_chain_retries_setup_with_a_fresh_token(
         return SimpleRunResult(True)
 
     monkeypatch.setattr(f'throng.extensions.{builtin_plugin_name}.isolate.run', execute)
-    error_type = InterruptedInstallationError if stage == 'installation' else PreparationCommandFailedError
+    if stage == 'installation':
+        error_type = InterruptedInstallationError
+        skipped = 'package' if cancelled_before_setup else 'another'
+        message = f'The installation of package {skipped!r} has been cancelled.'
+    else:
+        error_type = PreparationCommandFailedError
+        message = PREPARATION_FAILURE_MESSAGE
 
-    with pytest.raises(error_type):
+    with pytest.raises(error_type, match=match(message)):
         manager.chain('work', 'more', token=first_token)
 
     first_command = 'pip install package' if stage == 'installation' else 'first'
@@ -875,7 +888,7 @@ def test_preparation_cancellation_cleans_up_builtin_isolate(
             getattr(manager, operation)('must not run', token=token)
 
     try:
-        with pytest.raises(PreparationCommandFailedError) as caught:
+        with pytest.raises(PreparationCommandFailedError, match=match(PREPARATION_FAILURE_MESSAGE)) as caught:
             invoke()
 
         assert isinstance(caught.value.__cause__, InterruptedChainError)
@@ -941,6 +954,7 @@ def test_cancellation_during_setup_command_prevents_use(  # noqa: PLR0915
             future.set_result(None)
 
     error_type = InterruptedInstallationError if stage == 'installation' else PreparationCommandFailedError
+    message = "The installation of package 'first' failed." if stage == 'installation' else PREPARATION_FAILURE_MESSAGE
     # A cleanup deadlock must fail by timeout instead of blocking executor shutdown.
     worker = Thread(target=invoke, daemon=True)
     worker.start()
@@ -951,7 +965,7 @@ def test_cancellation_during_setup_command_prevents_use(  # noqa: PLR0915
         created[0][0].kill.assert_not_called()
         token.cancel()
         release.set()
-        with pytest.raises(error_type) as caught:
+        with pytest.raises(error_type, match=match(message)) as caught:
             future.result(timeout=5)
     finally:
         token.cancel()
@@ -994,8 +1008,9 @@ def test_scope_observes_cancellation_after_configuration(
     assert executions == []
     token.cancel()
     error_type = InterruptedInstallationError if stage == 'installation' else PreparationCommandFailedError
+    message = "The installation of package 'package' has been cancelled." if stage == 'installation' else PREPARATION_FAILURE_MESSAGE
 
-    with pytest.raises(error_type), context:
+    with pytest.raises(error_type, match=match(message)), context:
         pytest.fail('Cancellation before entry must prevent use.')
 
     assert executions == []
@@ -1027,7 +1042,7 @@ def test_configured_scopes_keep_tokens_independent(
     first, second = manager.scope(first_token), manager.scope(second_token)
     first_token.cancel()
 
-    with pytest.raises(PreparationCommandFailedError), first:
+    with pytest.raises(PreparationCommandFailedError, match=match(PREPARATION_FAILURE_MESSAGE)), first:
         pytest.fail('The first scope was cancelled.')
     assert executions == []
 
@@ -1152,7 +1167,7 @@ def test_failed_prepare_prevents_use(tmp_path, builtin_plugin_name, failure, ope
         "from pathlib import Path; Path('continued').write_text('yes')",
     )
     manager = throng(tmp_path, prepare=[failed, after])[builtin_plugin_name]
-    expectation = pytest.raises(PreparationCommandFailedError)
+    expectation = pytest.raises(PreparationCommandFailedError, match=match(PREPARATION_FAILURE_MESSAGE))
     if operation == 'get':
         with expectation as caught:
             manager.get(manager.read())
@@ -1219,7 +1234,10 @@ def test_failed_prepare_removes_directory_before_propagating(
         else PreparationCommandFailedError
     )
     try:
-        expectation = pytest.raises(expected_type)
+        expectation = pytest.raises(
+            expected_type,
+            match=match(PREPARATION_FAILURE_MESSAGE) if expected_type is PreparationCommandFailedError else None,
+        )
         if operation == 'get':
             with expectation as caught:
                 manager.get(manager.read())

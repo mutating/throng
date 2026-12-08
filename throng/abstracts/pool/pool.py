@@ -16,9 +16,9 @@ from throng.errors import (
 class IsolatePool:
     def __init__(self, manager: 'AbstractManager', size: int, reuse: bool, state: Optional[bytes], infrastructure_retries: int) -> None:
         if size <= 0:
-            raise ValueError
+            raise ValueError(f'Isolate pool size must be at least 1, got {size!r}.')
         if infrastructure_retries <= 0:
-            raise ValueError
+            raise ValueError(f'infrastructure_retries must be at least 1 for an isolate pool, got {infrastructure_retries!r}.')
 
         self.manager = manager
         self.queue = Queue()
@@ -44,9 +44,9 @@ class IsolatePool:
     def run(self, series: Union[str, List[str]]) -> Future:
         with self.lock:
             if self.killed:
-                raise IsolatePoolKilledError()
+                raise IsolatePoolKilledError('Cannot submit commands after isolate pool shutdown has started.')
             if not series:
-                raise ValueError
+                raise ValueError('Expected a non-empty command string or a non-empty list of commands.')
 
             future = Future(list(series) if isinstance(series, list) else series, [])
             self.queue.put(future)
@@ -103,7 +103,7 @@ class IsolatePool:
         interrupted: Optional[KeyboardInterrupt] = None
         with self.lock:
             if self.killed:
-                raise CannotKillAgainError()
+                raise CannotKillAgainError('Shutdown has already been requested for this isolate pool.')
             self.killed = True
 
         while True:

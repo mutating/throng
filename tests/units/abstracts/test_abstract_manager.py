@@ -3,7 +3,8 @@ import sys
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from pathlib import Path
-from threading import Event
+from shlex import join as shell_join
+from threading import Barrier, Event
 from types import MethodType
 from unittest.mock import MagicMock, Mock, call
 
@@ -27,6 +28,7 @@ from throng.errors import (
     NotSupportedCommandError,
     PreparationCommandFailedError,
 )
+from throng.extensions.directories.isolate import DirectoriesIsolate
 from throng.extensions.directories.manager import DirectoriesManager
 from throng.extensions.local.manager import LocalManager
 
@@ -705,28 +707,45 @@ def test_configured_scope_is_lazy_and_passes_token(monkeypatch, form, cancelled)
 
 
 @pytest.mark.parametrize(
-    ('first_form', 'second_form', 'cancelled'),
+    ('first_form', 'second_form', 'cancelled', 'state'),
     [
-        ('default', 'other', False),
-        ('explicit', 'default', False),
-        ('explicit', 'default', True),
-        ('default', 'default', False),
-        ('explicit', 'same', False),
-        ('explicit', 'same', True),
-        ('explicit', 'other', False),
-        ('explicit', 'other', True),
+        ('default', 'other', False, None),
+        ('explicit', 'default', False, None),
+        ('explicit', 'default', True, None),
+        ('default', 'default', False, None),
+        ('explicit', 'same', False, None),
+        ('explicit', 'same', True, None),
+        ('explicit', 'other', False, None),
+        ('explicit', 'other', True, None),
+        pytest.param('explicit', 'other', False, b'', id='empty-snapshot'),
+        pytest.param('explicit', 'other', False, b'\x00\xff', id='opaque-snapshot'),
     ],
 )
-def test_scope_rejects_token_redefinition(first_form, second_form, cancelled):
-    manager = Mock()
+def test_scope_rejects_token_redefinition(monkeypatch, tmp_path, first_form, second_form, cancelled, state):  # noqa: PLR0913
+    """Keep the first token and snapshot when a configured scope rejects new arguments."""
+    manager = LocalManager(tmp_path, None)
+    read, get = manager.read, manager.get
+    operations = []
+
+    def read_state():
+        snapshot = read()
+        operations.append(('read', snapshot))
+        return snapshot
+
+    def open_isolate(snapshot, **options):
+        operations.append(('get', snapshot, options['token']))
+        return get(snapshot, **options)
+
+    monkeypatch.setattr(manager, 'read', read_state)
+    monkeypatch.setattr(manager, 'get', open_isolate)
     token = SimpleToken(cancelled=cancelled)
-    context = ContextIsolateManager(manager)
+    context = manager.scope
     if first_form == 'default':
         context()
         original_token = context.token
         assert isinstance(original_token, DefaultToken)
     else:
-        context(token)
+        context(token, state)
         original_token = token
 
     if second_form == 'default':
@@ -735,14 +754,18 @@ def test_scope_rejects_token_redefinition(first_form, second_form, cancelled):
         options = {'token': token}
     else:
         options = {'token': SimpleToken()}
+    if state is not None:
+        options['state'] = b'changed'
 
-    with pytest.raises(ArgumentsRedefinitionError):
+    with pytest.raises(ArgumentsRedefinitionError, match=match('The token or the state were already defined earlier.')):
         context(**options)
 
-    assert manager.mock_calls == []
-    with context:
-        manager.get.assert_called_once_with(manager.read.return_value, token=original_token)
-        assert manager.get.call_args.kwargs['token'] is original_token
+    assert operations == []
+    with context as isolate:
+        assert isolate.path == tmp_path
+    expected = [('read', b''), ('get', b'', original_token)] if state is None else [('get', state, original_token)]
+    assert operations == expected
+    assert operations[-1][2] is original_token
 
 
 @pytest.mark.parametrize('operation', ['scope', 'run', 'chain'])
@@ -1198,40 +1221,81 @@ def test_closed_execution_preserves_result_when_cleanup_fails(monkeypatch, metho
 
 
 @pytest.mark.parametrize(('method', 'commands'), [('run', ('command',)), ('chain', ()), ('chain', ('first', 'second'))])
-def test_manager_rejects_negative_infrastructure_retries(method, commands):
+def test_manager_rejects_negative_infrastructure_retries(monkeypatch, tmp_path, method, commands):
     """Validate the retry count before running a command or chain."""
-    manager = Mock(spec=AbstractManager)
+    manager = LocalManager(tmp_path, None)
+
+    def unexpected_setup(*_args, **_options):
+        pytest.fail('A negative retry count must fail before isolate setup.')
+
+    monkeypatch.setattr(manager, 'read', unexpected_setup)
+    monkeypatch.setattr(manager, '_get', unexpected_setup)
     with pytest.raises(ValueError, match=match('infrastructure_retries must be non-negative, got -1.')):
-        getattr(AbstractManager, method)(manager, *commands, infrastructure_retries=-1)
-    assert manager.mock_calls == []
+        getattr(manager, method)(*commands, infrastructure_retries=-1)
 
 
-@pytest.mark.parametrize('size', [0, -1])
 @pytest.mark.parametrize('reuse', [False, True])
-def test_get_pool_rejects_nonpositive_size(size, reuse):
-    manager = LocalManager('.', None)
-    with pytest.raises(ValueError, match=match(f'Isolate pool size must be at least 1, got {size}.')):
-        manager.get_pool(size=size, reuse=reuse)
+@pytest.mark.parametrize(
+    ('options', 'error_type', 'message'),
+    [
+        pytest.param({'size': 0}, ValueError, 'Isolate pool size must be at least 1, got 0.', id='zero-size'),
+        pytest.param({'size': -1}, ValueError, 'Isolate pool size must be at least 1, got -1.', id='negative-size'),
+        pytest.param({'infrastructure_retries': 0}, ValueError, 'infrastructure_retries must be at least 1 for an isolate pool, got 0.', id='zero-retries'),
+        pytest.param({'infrastructure_retries': -1}, ValueError, 'infrastructure_retries must be at least 1 for an isolate pool, got -1.', id='negative-retries'),
+        pytest.param({}, OSError, 'snapshot unavailable', id='snapshot-failure'),
+    ],
+)
+def test_pool_validates_before_starting_workers(monkeypatch, tmp_path, reuse, options, error_type, message):  # noqa: PLR0913
+    """Fail validation or snapshot acquisition before starting threads or creating isolates."""
+    manager = LocalManager(tmp_path, None)
+    original_read = manager.read
+    read_error = OSError(message) if error_type is OSError else None
+    reads = []
 
+    def read_state():
+        reads.append(None)
+        if read_error is not None:
+            raise read_error
+        return original_read()
 
-@pytest.mark.parametrize('infrastructure_retries', [0, -1])
-@pytest.mark.parametrize('reuse', [False, True])
-def test_get_pool_rejects_nonpositive_infrastructure_retries(infrastructure_retries, reuse):
-    manager = LocalManager('.', None)
-    message = f'infrastructure_retries must be at least 1 for an isolate pool, got {infrastructure_retries}.'
-    with pytest.raises(ValueError, match=match(message)):
-        manager.get_pool(size=1, reuse=reuse, infrastructure_retries=infrastructure_retries)
+    def unexpected_start(*_args, **_options):
+        pytest.fail('Invalid pool initialization attempted to create a worker or isolate.')
+
+    monkeypatch.setattr(manager, 'read', read_state)
+    monkeypatch.setattr(manager, '_get', unexpected_start)
+    monkeypatch.setattr('throng.abstracts.pool.pool.Thread', unexpected_start)
+
+    parameters = {'size': 1, 'reuse': reuse, **options}
+    with pytest.raises(error_type, match=match(message)) as caught:
+        manager.get_pool(**parameters)
+
+    if read_error is not None:
+        assert caught.value is read_error
+    assert len(reads) == (1 if read_error is not None else 0)
 
 
 @pytest.mark.parametrize('series', ['', []])
 @pytest.mark.parametrize('reuse', [False, True])
-def test_pool_rejects_empty_series(series, reuse):
-    pool = LocalManager('.', None).get_pool(size=1, reuse=reuse)
+def test_pool_rejects_empty_series(monkeypatch, tmp_path, series, reuse):
+    """Reject empty inputs and close the unused pool without creating an isolate."""
+    manager = DirectoriesManager(tmp_path)
+    original_get = manager._get
+    created = []
+
+    def create_isolate(state, **options):
+        isolate = original_get(state, **options)
+        created.append(isolate)
+        return isolate
+
+    monkeypatch.setattr(manager, '_get', create_isolate)
+    pool = manager.get_pool(size=1, reuse=reuse)
     try:
         with pytest.raises(ValueError, match=match('Expected a non-empty command string or a non-empty list of commands.')):
             pool.run(series)
     finally:
         pool.kill()
+    assert created == []
+    assert not pool.threads[0].is_alive()
 
 
 @pytest.mark.parametrize('series', ['command', ['first', 'second']])
@@ -1270,20 +1334,37 @@ def test_pool_rejects_requests_during_and_after_shutdown(monkeypatch, series, re
 @pytest.mark.parametrize('cause_message', ['', 'setup failed [plugin].'])
 @pytest.mark.parametrize('series', ['command', ['first', 'second']])
 @pytest.mark.parametrize('reuse', [False, True])
-def test_pool_reports_setup_failure_message(monkeypatch, setting, cause_message, series, reuse):
-    """Preserve the setup error message and cause when the task fails before execution."""
-    manager = LocalManager('.', None, **{setting: ['setup']})
-    isolate = Mock(spec=AbstractIsolate)
+def test_pool_reports_setup_failure_message(monkeypatch, tmp_path, setting, cause_message, series, reuse):  # noqa: PLR0913
+    """Report the original setup cause and stop after cleaning the failed isolate."""
+    manager = DirectoriesManager(tmp_path, **{setting: ['setup']})
+    original_get = manager._get
     cause = RuntimeError(cause_message)
     if setting == 'packages':
-        isolate.install.side_effect = cause
         error_type = InterruptedInstallationError
         message = cause_message or INSTALLATION_FAILURE_MESSAGE
     else:
-        isolate.chain.side_effect = cause
         error_type = PreparationCommandFailedError
         message = PREPARATION_FAILURE_MESSAGE
-    monkeypatch.setattr(manager, '_get', Mock(return_value=isolate))
+    created, operations = [], []
+
+    def create_isolate(state, **options):
+        isolate = original_get(state, **options)
+        created.append((isolate, options['token']))
+        close = isolate.kill
+
+        def fail_setup(command, token):
+            operations.append((command, token))
+            raise cause
+
+        def close_isolate():
+            close()
+            operations.append(('close', isolate))
+
+        monkeypatch.setattr(isolate, '_run', fail_setup)
+        monkeypatch.setattr(isolate, 'kill', close_isolate)
+        return isolate
+
+    monkeypatch.setattr(manager, '_get', create_isolate)
 
     pool = manager.get_pool(size=1, reuse=reuse)
     try:
@@ -1296,59 +1377,125 @@ def test_pool_reports_setup_failure_message(monkeypatch, setting, cause_message,
     assert isinstance(future.exception, error_type)
     assert re.fullmatch(match(message), str(future.exception)) is not None
     assert future.exception.__cause__ is cause
-    isolate.run.assert_not_called()
-    isolate.kill.assert_called_once_with()
+    [(isolate, token)] = created
+    setup = 'pip install setup' if setting == 'packages' else 'setup'
+    assert operations == [(setup, token), ('close', isolate)]
+    assert not isolate.path.exists()
 
 
-def test_pooled_run_preserves_result_when_cleanup_fails(monkeypatch):
-    """Deliver the completed result to the future after running the command once."""
-    manager = LocalManager('.', None)
-    isolate = Mock(spec=AbstractIsolate)
-    completed = SimpleRunResult(True)
-    isolate.run.return_value = completed
+@pytest.mark.parametrize('reuse', [False, True])
+@pytest.mark.parametrize('chain', [False, True], ids=['single', 'chain'])
+def test_pooled_run_preserves_result_when_cleanup_fails(monkeypatch, tmp_path, reuse, chain):
+    """Keep completed results without replaying a task when its isolate fails to close."""
+    python = Path(sys.executable).as_posix()
+    commands = [shell_join([python, '-c', "import sys; print('output'); print('diagnostic', file=sys.stderr); sys.exit(7)"])]
+    if chain:
+        commands.append(shell_join([python, '-c', "print('second')"]))
+    manager = DirectoriesManager(tmp_path)
+    original_get = manager._get
     error = InfrastructureError('worker lost during cleanup')
-    isolate.kill.side_effect = error
-    get = Mock(return_value=isolate)
-    monkeypatch.setattr(manager, 'get', get)
+    created, executions, closed = [], [], []
 
-    pool = manager.get_pool(size=1, reuse=False)
+    def create_isolate(state, **options):
+        isolate = original_get(state, **options)
+        created.append(isolate)
+        run, close = isolate._run, isolate.kill
+
+        def execute(command, **run_options):
+            result = run(command, **run_options)
+            executions.append((command, result))
+            return result
+
+        def fail_close():
+            close()
+            closed.append(isolate)
+            raise error
+
+        monkeypatch.setattr(isolate, '_run', execute)
+        monkeypatch.setattr(isolate, 'kill', fail_close)
+        return isolate
+
+    monkeypatch.setattr(manager, '_get', create_isolate)
+
+    shutdown = nullcontext()
+    if reuse:
+        shutdown = pytest.raises(ExceptionGroup if sys.version_info >= (3, 11) else InfrastructureError)
+    pool = manager.get_pool(size=1, reuse=reuse)
     try:
-        future = pool.run('command')
+        future = pool.run(commands if chain else commands[0])
     finally:
-        pool.kill()
+        with shutdown as caught:
+            pool.kill()
 
     assert future.done
     assert future.exception is None
-    assert future.results == [completed]
-    get.assert_called_once()
-    isolate.run.assert_called_once()
-    isolate.kill.assert_called_once_with()
+    assert [command for command, _ in executions] == commands
+    assert len(future.results) == len(commands)
+    assert all(result is original for result, (_, original) in zip(future.results, executions))
+    assert future.results[0].success is False
+    assert future.results[0].returncode == 7
+    assert future.results[0].stdout == 'output\n'
+    assert future.results[0].stderr == 'diagnostic\n'
+    [isolate] = created
+    assert closed == [isolate]
+    assert not isolate.path.exists()
+    if reuse:
+        if sys.version_info >= (3, 11):
+            assert caught.value.exceptions == (error,)
+        else:
+            assert caught.value is error
 
 
-def test_pool_kill_attempts_all_cleanup_and_reports_errors(monkeypatch):
+def test_pool_kill_attempts_all_cleanup_and_reports_errors(monkeypatch, tmp_path):
     """Attempt every cleanup and report failures according to the Python version."""
-    pool = LocalManager('.', None).get_pool(size=3, reuse=True)
+    gate = Barrier(4, timeout=10)
+    original_run = DirectoriesIsolate._run
+
+    def execute(isolate, command, **options):
+        gate.wait()
+        return original_run(isolate, command, **options)
+
+    monkeypatch.setattr(DirectoriesIsolate, '_run', execute)
+    pool = DirectoriesManager(tmp_path).get_pool(size=3, reuse=True)
     first_error = InfrastructureError('first cleanup failed')
     second_error = OSError('second cleanup failed')
-    isolates = [Mock(spec=AbstractIsolate) for _ in range(3)]
-    isolates[0].kill.side_effect = first_error
-    isolates[1].kill.side_effect = second_error
-    for creator, isolate in zip(pool.creators, isolates):
-        monkeypatch.setattr(creator, 'isolate', isolate)
+    command = shell_join([Path(sys.executable).as_posix(), '-c', "print('finished')"])
+    closed = []
+    try:
+        futures = [pool.run(command) for _ in pool.threads]
+        gate.wait()
+        isolates = [creator.isolate for creator in pool.creators]
+        for isolate, error in zip(isolates, (first_error, second_error, None)):
+            close = isolate.kill
+
+            def close_isolate(original=close, current=isolate, failure=error):
+                original()
+                closed.append(current)
+                if failure is not None:
+                    raise failure
+
+            monkeypatch.setattr(isolate, 'kill', close_isolate)
+
+        with pytest.raises(ExceptionGroup if sys.version_info >= (3, 11) else InfrastructureError) as caught:
+            pool.kill()
+    finally:
+        if not pool.killed:
+            gate.abort()
+            pool.kill()
 
     if sys.version_info >= (3, 11):
-        with pytest.raises(ExceptionGroup) as grouped:
-            pool.kill()
-
-        assert grouped.value.exceptions == (first_error, second_error)
+        assert caught.value.exceptions == (first_error, second_error)
+        assert re.fullmatch(match('Failed to clean up pool isolates.'), caught.value.message) is not None
     else:
-        with pytest.raises(InfrastructureError) as caught:
-            pool.kill()
-
         assert caught.value is first_error
 
     for isolate in isolates:
-        isolate.kill.assert_called_once_with()
+        assert closed.count(isolate) == 1
+        assert not isolate.path.exists()
+    for future in futures:
+        assert future.done
+        assert future.exception is None
+        assert [result.stdout for result in future.results] == ['finished\n']
 
     with pytest.raises(IsolatePoolKilledError, match=match(POOL_SUBMISSION_REJECTED_MESSAGE)):
         pool.run('command')
@@ -1356,45 +1503,105 @@ def test_pool_kill_attempts_all_cleanup_and_reports_errors(monkeypatch):
         pool.kill()
 
 
-@pytest.mark.parametrize('wait_step', ['queue', 'cleanup', 'thread'])
-@pytest.mark.parametrize('cleanup_error_type', [None, OSError])
-def test_pool_kill_defers_keyboard_interrupt(monkeypatch, wait_step, cleanup_error_type):
-    """Finish the shutdown and report the first interruption with any cleanup error."""
-    pool = LocalManager('.', None).get_pool(size=1, reuse=True)
-    isolate = Mock(spec=AbstractIsolate)
-    completed = SimpleRunResult(True)
-    isolate.run.return_value = completed
+@pytest.mark.parametrize(
+    ('wait_step', 'cleanup_error_type'),
+    [
+        *[(step, error) for step in ('queue', 'cleanup', 'thread') for error in (None, OSError)],
+        pytest.param('blocked-cleanup', OSError, id='interrupt-while-another-worker-is-cleaning'),
+    ],
+)
+def test_pool_kill_defers_keyboard_interrupt(monkeypatch, tmp_path, wait_step, cleanup_error_type):  # noqa: PLR0915
+    """Finish all cleanup and joins before reporting the first interrupt and its cause.
+
+    In the two-worker case, hold one cleanup across the interrupts and make
+    the join probes verify that both workers finished cleaning before any join.
+    """
+    blocked_cleanup = wait_step == 'blocked-cleanup'
+    size = 2 if blocked_cleanup else 1
+    gate = Barrier(size + 1, timeout=10)
+    original_run = DirectoriesIsolate._run
+
+    def execute(isolate, command, **options):
+        gate.wait()
+        return original_run(isolate, command, **options)
+
+    monkeypatch.setattr(DirectoriesIsolate, '_run', execute)
+    pool = DirectoriesManager(tmp_path).get_pool(size=size, reuse=True)
+    command = shell_join([Path(sys.executable).as_posix(), '-c', "print('completed')"])
     error = cleanup_error_type('cleanup failed') if cleanup_error_type is not None else None
-    isolate.kill.side_effect = error
-    monkeypatch.setattr(pool.creators[0], 'isolate', isolate)
-
-    thread = pool.threads[0]
-    target, method = {
-        'queue': (pool.queue, 'join'),
-        'cleanup': (pool.worker_finished[0], 'wait'),
-        'thread': (thread, 'join'),
-    }[wait_step]
-    wait = getattr(target, method)
+    cleaning, release = Event(), Event()
+    closed, joined, waits = [], [], []
     first_interrupt = KeyboardInterrupt('first interrupt')
-    interrupt = Mock(side_effect=[first_interrupt, KeyboardInterrupt('second interrupt'), None])
+    interrupts = [first_interrupt, KeyboardInterrupt('second interrupt')]
 
-    def wait_with_interruptions():
-        interrupt()
-        return wait()
+    try:
+        futures = [pool.run(command) for _ in pool.threads]
+        gate.wait()
+        isolates = [creator.isolate for creator in pool.creators]
+        for index, isolate in enumerate(isolates):
+            native_close = isolate.kill
 
-    monkeypatch.setattr(target, method, wait_with_interruptions)
-    future = pool.run('command')
+            def close_isolate(close=native_close, current=isolate, worker_index=index):
+                if worker_index == 1:
+                    cleaning.set()
+                    assert release.wait(10)
+                close()
+                closed.append(current)
+                if worker_index == 0 and error is not None:
+                    raise error
 
-    with pytest.raises(KeyboardInterrupt) as caught:
-        pool.kill()
+            monkeypatch.setattr(isolate, 'kill', close_isolate)
+
+        if blocked_cleanup:
+            for worker in pool.threads:
+                original_join = worker.join
+
+                def join_after_cleanup(join=original_join, current=worker):
+                    assert all(event.is_set() for event in pool.worker_finished)
+                    join()
+                    joined.append(current)
+
+                monkeypatch.setattr(worker, 'join', join_after_cleanup)
+
+        target, method = {
+            'queue': (pool.queue, 'join'),
+            'cleanup': (pool.worker_finished[0], 'wait'),
+            'thread': (pool.threads[0], 'join'),
+            'blocked-cleanup': (pool.worker_finished[-1], 'wait'),
+        }[wait_step]
+        wait = getattr(target, method)
+
+        def wait_with_interruptions():
+            if blocked_cleanup:
+                assert cleaning.wait(10)
+                assert not pool.worker_finished[-1].is_set()
+            waits.append(None)
+            if len(waits) <= len(interrupts):
+                raise interrupts[len(waits) - 1]
+            release.set()
+            return wait()
+
+        monkeypatch.setattr(target, method, wait_with_interruptions)
+        with pytest.raises(KeyboardInterrupt) as caught:
+            pool.kill()
+    finally:
+        release.set()
+        if not pool.killed:
+            gate.abort()
+            pool.kill()
 
     assert caught.value is first_interrupt
-    assert interrupt.call_count == 3
-    assert future.done
-    assert future.exception is None
-    assert future.results == [completed]
-    assert not thread.is_alive()
-    isolate.kill.assert_called_once_with()
+    assert len(waits) == 3
+    for future in futures:
+        assert future.done
+        assert future.exception is None
+        assert [result.stdout for result in future.results] == ['completed\n']
+    assert all(not worker.is_alive() for worker in pool.threads)
+    for isolate in isolates:
+        assert closed.count(isolate) == 1
+        assert not isolate.path.exists()
+    if blocked_cleanup:
+        assert joined == pool.threads
     cause = caught.value.__cause__
     if error is not None and sys.version_info >= (3, 11):
         assert isinstance(cause, ExceptionGroup)
@@ -1408,20 +1615,41 @@ def test_pool_kill_defers_keyboard_interrupt(monkeypatch, wait_step, cleanup_err
         pool.kill()
 
 
-def test_pool_reports_cleanup_error_during_retry(monkeypatch):
-    """Report a failed retry reset through the affected task's future."""
-    manager = LocalManager('.', None)
-    isolate = Mock(spec=AbstractIsolate)
+def test_pool_reports_cleanup_error_during_retry(monkeypatch, tmp_path):
+    """Report a failed reset to its task and replace the discarded isolate for the next task."""
+    manager = DirectoriesManager(tmp_path)
+    original_get = manager._get
     execution_error = InfrastructureError('worker lost during execution')
     cleanup_error = OSError('retry cleanup failed')
-    isolate.run.side_effect = execution_error
-    isolate.kill.side_effect = cleanup_error
-    get = Mock(return_value=isolate)
-    monkeypatch.setattr(manager, 'get', get)
+    acquisitions, closed = [], []
+
+    def create_isolate(state, **options):
+        isolate = original_get(state, **options)
+        acquisitions.append(isolate)
+        close = isolate.kill
+        first = len(acquisitions) == 1
+
+        def lost_worker(_command, **_options):
+            raise execution_error
+
+        def close_isolate():
+            close()
+            closed.append(isolate)
+            if first:
+                raise cleanup_error
+
+        if first:
+            monkeypatch.setattr(isolate, '_run', lost_worker)
+        monkeypatch.setattr(isolate, 'kill', close_isolate)
+        return isolate
+
+    monkeypatch.setattr(manager, '_get', create_isolate)
+    command = shell_join([Path(sys.executable).as_posix(), '-c', "print('next')"])
 
     pool = manager.get_pool(size=1, reuse=True, infrastructure_retries=1)
     try:
-        future = pool.run('command')
+        future = pool.run(command)
+        following = pool.run(command)
     finally:
         pool.kill()
 
@@ -1429,24 +1657,35 @@ def test_pool_reports_cleanup_error_during_retry(monkeypatch):
     assert future.exception is cleanup_error
     assert cleanup_error.__context__ is execution_error
     assert future.results == []
-    get.assert_called_once()
-    isolate.kill.assert_called_once_with()
+    assert following.done
+    assert following.exception is None
+    assert [result.stdout for result in following.results] == ['next\n']
+    assert len(acquisitions) == 2
+    assert acquisitions[0].path != acquisitions[1].path
+    assert closed == acquisitions
+    assert all(not isolate.path.exists() for isolate in acquisitions)
 
 
 @pytest.mark.parametrize(
-    ('series', 'method', 'commands'),
-    [('command', 'run', ('command',)), (['command'], 'chain', ('command',)), (['prepare', 'command'], 'chain', ('prepare', 'command'))],
+    ('method', 'labels'),
+    [('run', ('command',)), ('chain', ('command',)), ('chain', ('prepare', 'command'))],
 )
-def test_pool_dispatches_commands_and_series(monkeypatch, series, method, commands):
+def test_pool_dispatches_commands_and_series(monkeypatch, tmp_path, method, labels):
     """Keep the input shape and delegate through the plugin with a single retry budget."""
-    manager = LocalManager('.', None)
-    handlers = Mock()
-    result = SimpleRunResult(True)
-    expected = [result for _ in commands]
-    handlers.run.return_value = result
-    handlers.chain.return_value = expected
-    monkeypatch.setattr(manager, 'run', handlers.run)
-    monkeypatch.setattr(manager, 'chain', handlers.chain)
+    manager = LocalManager(tmp_path, None)
+    commands = tuple(shell_join([Path(sys.executable).as_posix(), '-c', f'print({label!r})']) for label in labels)
+    series = commands[0] if method == 'run' else list(commands)
+    calls, results = [], []
+    for name in ('run', 'chain'):
+        original = getattr(manager, name)
+
+        def execute(*commands, operation=name, run=original, **options):
+            calls.append((operation, commands, options))
+            result = run(*commands, **options)
+            results.extend([result] if operation == 'run' else result)
+            return result
+
+        monkeypatch.setattr(manager, name, execute)
 
     pool = manager.get_pool(size=1, reuse=False, state=b'snapshot')
     try:
@@ -1459,103 +1698,171 @@ def test_pool_dispatches_commands_and_series(monkeypatch, series, method, comman
         assert future.series is not series
     assert future.done
     assert future.exception is None
-    assert future.results == expected
-    token = getattr(handlers, method).call_args.kwargs['token']
-    assert handlers.mock_calls == [getattr(call, method)(*commands, token=token, exception=False, infrastructure_retries=0, state=b'snapshot')]
+    assert [result.stdout for result in future.results] == [f'{label}\n' for label in labels]
+    assert future.results == results
+    assert all(actual is expected for actual, expected in zip(future.results, results))
+    [(operation, submitted, options)] = calls
+    assert operation == method
+    assert submitted == commands
+    assert isinstance(options['token'], DefaultToken)
+    assert options == {'token': options['token'], 'exception': False, 'infrastructure_retries': 0, 'state': b'snapshot'}
 
 
+@pytest.mark.parametrize('reuse', [True, False])
+@pytest.mark.parametrize('series', ['command', ['prepare', 'command']], ids=['single', 'chain'])
 @pytest.mark.parametrize(
-    ('series', 'method', 'commands'),
-    [('command', 'run', ('command',)), (['prepare', 'command'], 'chain', ('prepare', 'command'))],
+    'outcome',
+    [
+        pytest.param((InfrastructureError, 2, True), id='recovers-on-last-attempt'),
+        pytest.param((InfrastructureError, 3, False), id='exhausts-pool-budget'),
+        pytest.param((OSError, 1, False), id='ordinary-error'),
+    ],
 )
-def test_pool_retries_isolate_acquisition(monkeypatch, series, method, commands):
-    """Acquire a fresh isolate before executing the task after an infrastructure failure."""
-    manager = LocalManager('.', None)
-    isolate = Mock(spec=AbstractIsolate)
-    completed = SimpleRunResult(True)
-    expected = [completed for _ in commands]
-    isolate.run.return_value = completed
-    isolate.chain.return_value = expected
-    get = Mock(side_effect=[InfrastructureError('worker lost during acquisition'), isolate])
-    monkeypatch.setattr(manager, 'get', get)
+def test_pool_retries_isolate_acquisition(monkeypatch, tmp_path, reuse, series, outcome):
+    """Use one acquisition retry budget and deliver the last error or the eventual result."""
+    error_type, failure_count, recovers = outcome
+    method = 'run' if isinstance(series, str) else 'chain'
+    labels = (series,) if isinstance(series, str) else tuple(series)
+    commands = tuple(shell_join([Path(sys.executable).as_posix(), '-c', f'print({label!r})']) for label in labels)
+    manager = DirectoriesManager(tmp_path)
+    original_get = manager._get
+    snapshot = manager.read()
+    errors = [error_type(f'acquisition failed on attempt {index + 1}') for index in range(failure_count)]
+    attempts, created, executions, closed = [], [], [], []
 
-    pool = manager.get_pool(size=1, reuse=True, state=b'snapshot', infrastructure_retries=1)
+    def create_isolate(state, **options):
+        attempt = len(attempts)
+        attempts.append((state, options['token']))
+        if attempt < failure_count:
+            raise errors[attempt]
+        isolate = original_get(state, **options)
+        created.append(isolate)
+        execute, close = getattr(isolate, method), isolate.kill
+
+        def do_execute(*commands, **run_options):
+            result = execute(*commands, **run_options)
+            executions.append((commands, run_options, result))
+            return result
+
+        def close_isolate():
+            close()
+            closed.append(isolate)
+
+        monkeypatch.setattr(isolate, method, do_execute)
+        monkeypatch.setattr(isolate, 'kill', close_isolate)
+        return isolate
+
+    monkeypatch.setattr(manager, '_get', create_isolate)
+
+    pool = manager.get_pool(size=1, reuse=reuse, state=snapshot, infrastructure_retries=2)
     try:
-        future = pool.run(series)
+        future = pool.run(commands[0] if method == 'run' else list(commands))
     finally:
         pool.kill()
 
     assert future.done
-    assert future.exception is None
-    assert future.results == expected
-    assert get.call_args_list == [call(b'snapshot'), call(b'snapshot')]
-    getattr(isolate, method).assert_called_once_with(*commands)
-    isolate.kill.assert_called_once_with()
+    assert [state for state, _ in attempts] == [snapshot] * (failure_count + int(recovers))
+    if recovers:
+        assert future.exception is None
+        assert [result.stdout for result in future.results] == [f'{label}\n' for label in labels]
+        [(executed, options, result)] = executions
+        expected = [result] if method == 'run' else result
+        assert all(actual is original for actual, original in zip(future.results, expected))
+        assert executed == commands
+        assert options == ({} if reuse else {'token': attempts[-1][1], 'exception': False})
+        [isolate] = created
+        assert closed == [isolate]
+        assert not isolate.path.exists()
+    else:
+        assert future.exception is errors[-1]
+        assert future.results == []
+        assert created == executions == closed == []
 
 
-@pytest.mark.parametrize(('error_type', 'attempts'), [(InfrastructureError, 3), (OSError, 1)])
-def test_pool_reports_isolate_acquisition_failure(monkeypatch, error_type, attempts):
-    """Retry only infrastructure failures and preserve the final acquisition error."""
-    manager = LocalManager('.', None)
-    errors = [error_type(f'isolate acquisition failed on attempt {index + 1}') for index in range(attempts)]
-    get = Mock(side_effect=errors)
-    monkeypatch.setattr(manager, 'get', get)
-
-    pool = manager.get_pool(size=1, reuse=True, state=b'snapshot', infrastructure_retries=2)
-    try:
-        future = pool.run('command')
-    finally:
-        pool.kill()
-
-    assert future.done
-    assert future.exception is errors[-1]
-    assert future.results == []
-    assert get.call_args_list == [call(b'snapshot')] * attempts
-
-
-def test_chain_restarts_on_a_new_isolate_after_infrastructure_failure(monkeypatch):
-    """Repeat preparation and execution on one fresh isolate after losing the first."""
-    manager = LocalManager('.', None)
-    first, second = Mock(spec=AbstractIsolate), Mock(spec=AbstractIsolate)
-    first.chain = MethodType(AbstractIsolate.chain, first)
-    second.chain = MethodType(AbstractIsolate.chain, second)
-    first.run.side_effect = [SimpleRunResult(True), InfrastructureError('worker lost during execution')]
-    expected = [SimpleRunResult(True), SimpleRunResult(True, 0, 'completed')]
-    second.run.side_effect = expected
-    get = Mock(side_effect=[first, second])
-    monkeypatch.setattr(manager, 'get', get)
-
-    token = SimpleToken()
-    assert manager.chain('prepare', 'command', token=token, infrastructure_retries=1, state=b'snapshot') == expected
-
-    commands = [call('prepare', token=token, exception=False), call('command', token=token, exception=False)]
-    assert get.call_args_list == [call(b'snapshot', token=token), call(b'snapshot', token=token)]
-    assert first.run.call_args_list == commands
-    assert second.run.call_args_list == commands
-    first.kill.assert_called_once_with()
-    second.kill.assert_called_once_with()
-
-
-@pytest.mark.parametrize('infrastructure_retries', [0, 2])
-def test_chain_propagates_the_last_infrastructure_error(monkeypatch, infrastructure_retries):
-    """Use the configured number of retries and raise the original final error."""
-    manager = LocalManager('.', None)
+@pytest.mark.parametrize(('method', 'labels'), [('run', ('command',)), ('chain', ('A', 'B', 'C'))])
+@pytest.mark.parametrize(
+    'scenario',
+    [
+        pytest.param(('read', None, 1, True), id='read-recovers'),
+        pytest.param(('get', b'', 1, True), id='get-recovers-with-empty-snapshot'),
+        pytest.param(('execute', b'\x00\xff', 1, True), id='execution-recovers'),
+        pytest.param(('execute', b'snapshot', 2, False), id='execution-exhausts-budget'),
+        pytest.param(('execute', b'snapshot', 0, False), id='execution-without-retries'),
+    ],
+)
+def test_manager_retries_infrastructure_failure(monkeypatch, tmp_path, method, labels, scenario):  # noqa: PLR0915
+    """Retry a direct call with the same inputs and preserve the last result or error."""
+    stage, state, infrastructure_retries, recovers = scenario
+    manager = LocalManager(tmp_path, None)
+    original_read, original_get = manager.read, manager._get
+    commands = tuple(shell_join([Path(sys.executable).as_posix(), '-c', f'print({label!r})']) for label in labels)
+    token, policy = SimpleToken(), ValueError('command policy')
     attempts = infrastructure_retries + 1
-    isolates = [Mock(spec=AbstractIsolate) for _ in range(attempts)]
-    errors = [InfrastructureError(f'worker lost on attempt {index}') for index in range(attempts)]
-    get = Mock(side_effect=isolates)
-    monkeypatch.setattr(manager, 'get', get)
-    for isolate, error in zip(isolates, errors):
-        isolate.chain.side_effect = error
+    failures = [InfrastructureError(f'worker lost on attempt {index}') for index in range(attempts - int(recovers))]
+    reads, acquisitions, created, closed, executions, completed = [], [], [], [], [], []
 
-    with pytest.raises(InfrastructureError) as caught:
-        manager.chain('command', infrastructure_retries=infrastructure_retries)
+    def read_state():
+        reads.append(None)
+        if stage == 'read' and len(reads) == 1:
+            raise failures[0]
+        return original_read()
 
-    assert caught.value is errors[-1]
-    assert get.call_count == attempts
-    for isolate in isolates:
-        isolate.chain.assert_called_once()
-        isolate.kill.assert_called_once_with()
+    def create_isolate(snapshot, **options):
+        acquisitions.append((snapshot, options['token']))
+        if stage == 'get' and len(acquisitions) == 1:
+            raise failures[0]
+        isolate = original_get(snapshot, **options)
+        index = len(created)
+        created.append(isolate)
+        executions.append([])
+        completed.append([])
+        run, close = isolate.run, isolate.kill
+        failing_command = commands[min(1, len(commands) - 1)]
+
+        def do_execute(command, **run_options):
+            executions[index].append((command, run_options))
+            if stage == 'execute' and index < len(failures) and command == failing_command:
+                raise failures[index]
+            result = run(command, **run_options)
+            completed[index].append(result)
+            return result
+
+        def close_isolate():
+            close()
+            closed.append(isolate)
+
+        monkeypatch.setattr(isolate, 'run', do_execute)
+        monkeypatch.setattr(isolate, 'kill', close_isolate)
+        return isolate
+
+    monkeypatch.setattr(manager, 'read', read_state)
+    monkeypatch.setattr(manager, '_get', create_isolate)
+
+    execute = getattr(manager, method)
+    options = {'token': token, 'exception': policy, 'infrastructure_retries': infrastructure_retries, 'state': state}
+    if recovers:
+        result = execute(*commands, **options)
+        if method == 'run':
+            assert result is completed[-1][0]
+            assert result.stdout == f'{labels[0]}\n'
+        else:
+            assert [output.stdout for output in result] == [f'{label}\n' for label in labels]
+            assert all(actual is original for actual, original in zip(result, completed[-1]))
+    else:
+        with pytest.raises(InfrastructureError) as caught:
+            execute(*commands, **options)
+        assert caught.value is failures[-1]
+
+    assert len(reads) == (2 if stage == 'read' else 0)
+    snapshot = b'' if state is None else state
+    assert len(created) == (attempts if stage == 'execute' else 1)
+    assert acquisitions == [(snapshot, token)] * (attempts if stage == 'get' else len(created))
+    assert all(actual_token is token for _, actual_token in acquisitions)
+    assert closed == created
+    for index, attempted in enumerate(executions):
+        failed = stage == 'execute' and index < len(failures)
+        expected_commands = commands[:2] if failed else commands
+        assert attempted == [(command, {'token': token, 'exception': policy}) for command in expected_commands]
 
 
 @pytest.mark.parametrize(

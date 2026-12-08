@@ -494,27 +494,33 @@ def test_prepare_finishes_in_order_before_use(
 
 
 @pytest.mark.parametrize('reuse', [False, True])
-def test_pool_series_shares_one_isolate(tmp_path, monkeypatch, reuse):
-    """A command in a pooled series can read a file prepared by the preceding command."""
+def test_pool_series_shares_one_isolate(tmp_path, reuse):
+    """Share files within a series and retain them between tasks only when reusing the isolate."""
     manager = directories(tmp_path)
-    created = record_created_isolates(monkeypatch, manager)
-    prepare = run_python_command("from pathlib import Path; Path('prepared').write_text('ready')")
-    read = run_python_command("from pathlib import Path; print(Path('prepared').read_text())")
+    prepare = run_python_command("from pathlib import Path; Path('prepared').write_text('ready'); print(Path.cwd())")
+    read = run_python_command("from pathlib import Path; p = Path('prepared'); print(Path.cwd()); print(p.read_text() if p.exists() else 'missing')")
 
     pool = manager.get_pool(size=1, reuse=reuse)
     try:
         future = pool.run([prepare, read])
+        following = pool.run(read)
     finally:
         pool.kill()
 
     assert future.done
     assert future.exception is None
     assert [result.success for result in future.results] == [True, True]
-    assert future.results[1].stdout == 'ready\n'
-    assert len(created) == 1
-    isolate, _ = created[0]
-    assert not isolate.path.exists()
-    isolate.kill.assert_called_once_with()
+    directory = future.results[0].stdout.strip()
+    assert future.results[1].stdout.splitlines() == [directory, 'ready']
+    assert following.done
+    assert following.exception is None
+    assert len(following.results) == 1
+    assert following.results[0].success
+    following_directory, contents = following.results[0].stdout.splitlines()
+    assert contents == ('ready' if reuse else 'missing')
+    assert (following_directory == directory) is reuse
+    assert not Path(directory).exists()
+    assert not Path(following_directory).exists()
 
 
 def test_prepare_runs_for_each_new_isolate(tmp_path, builtin_plugin_name, recorded_executions):

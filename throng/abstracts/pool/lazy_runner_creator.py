@@ -24,8 +24,13 @@ class LazyCommandRunnerCreator:
         self.isolate = self.manager.get(self.state)
         return self.isolate
 
-    def reset(self) -> None:
+    def reset(self) -> Optional[Exception]:
         if self.reuse and self.isolate is not None:
             isolate = self.isolate
             self.isolate = None
-            isolate.kill()
+            try:
+                isolate.kill()
+            except Exception as error:  # noqa: BLE001
+                return error
+
+        return None

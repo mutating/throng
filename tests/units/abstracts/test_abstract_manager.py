@@ -1217,13 +1217,11 @@ def test_pool_kill_attempts_all_cleanup_and_reports_errors(monkeypatch):
     pool = LocalManager('.', None).get_pool(size=3, reuse=True)
     first_error = InfrastructureError('first cleanup failed')
     second_error = OSError('second cleanup failed')
-    resets = [
-        Mock(side_effect=first_error),
-        Mock(side_effect=second_error),
-        Mock(return_value=None),
-    ]
-    for creator, reset in zip(pool.creators, resets):
-        monkeypatch.setattr(creator, 'reset', reset)
+    isolates = [Mock(spec=AbstractIsolate) for _ in range(3)]
+    isolates[0].kill.side_effect = first_error
+    isolates[1].kill.side_effect = second_error
+    for creator, isolate in zip(pool.creators, isolates):
+        monkeypatch.setattr(creator, 'isolate', isolate)
 
     if sys.version_info >= (3, 11):
         with pytest.raises(ExceptionGroup) as grouped:
@@ -1236,8 +1234,80 @@ def test_pool_kill_attempts_all_cleanup_and_reports_errors(monkeypatch):
 
         assert caught.value is first_error
 
-    for reset in resets:
-        reset.assert_called_once_with()
+    for isolate in isolates:
+        isolate.kill.assert_called_once_with()
+
+
+@pytest.mark.parametrize('wait_step', ['queue', 'cleanup', 'thread'])
+@pytest.mark.parametrize('cleanup_error_type', [None, OSError])
+def test_pool_kill_defers_keyboard_interrupt(monkeypatch, wait_step, cleanup_error_type):
+    """Finish the shutdown and report the first interruption with any cleanup error."""
+    pool = LocalManager('.', None).get_pool(size=1, reuse=True)
+    isolate = Mock(spec=AbstractIsolate)
+    completed = SimpleRunResult(True)
+    isolate.run.return_value = completed
+    error = cleanup_error_type('cleanup failed') if cleanup_error_type is not None else None
+    isolate.kill.side_effect = error
+    monkeypatch.setattr(pool.creators[0], 'isolate', isolate)
+
+    thread = pool.threads[0]
+    target, method = {
+        'queue': (pool.queue, 'join'),
+        'cleanup': (pool.worker_finished[0], 'wait'),
+        'thread': (thread, 'join'),
+    }[wait_step]
+    wait = getattr(target, method)
+    first_interrupt = KeyboardInterrupt('first interrupt')
+    interrupt = Mock(side_effect=[first_interrupt, KeyboardInterrupt('second interrupt'), None])
+
+    def wait_with_interruptions():
+        interrupt()
+        return wait()
+
+    monkeypatch.setattr(target, method, wait_with_interruptions)
+    future = pool.run('command')
+
+    with pytest.raises(KeyboardInterrupt) as caught:
+        pool.kill()
+
+    assert caught.value is first_interrupt
+    assert interrupt.call_count == 3
+    assert future.done
+    assert future.exception is None
+    assert future.results == [completed]
+    assert not thread.is_alive()
+    isolate.kill.assert_called_once_with()
+    cause = caught.value.__cause__
+    if error is not None and sys.version_info >= (3, 11):
+        assert isinstance(cause, ExceptionGroup)
+        assert cause.exceptions == (error,)
+    else:
+        assert cause is error
+
+
+def test_pool_reports_cleanup_error_during_retry(monkeypatch):
+    """Report a failed retry reset through the affected task's future."""
+    manager = LocalManager('.', None)
+    isolate = Mock(spec=AbstractIsolate)
+    execution_error = InfrastructureError('worker lost during execution')
+    cleanup_error = OSError('retry cleanup failed')
+    isolate.run.side_effect = execution_error
+    isolate.kill.side_effect = cleanup_error
+    get = Mock(return_value=isolate)
+    monkeypatch.setattr(manager, 'get', get)
+
+    pool = manager.get_pool(size=1, reuse=True, infrastructure_retries=1)
+    try:
+        future = pool.run('command')
+    finally:
+        pool.kill()
+
+    assert future.done
+    assert future.exception is cleanup_error
+    assert cleanup_error.__context__ is execution_error
+    assert future.results == []
+    get.assert_called_once()
+    isolate.kill.assert_called_once_with()
 
 
 @pytest.mark.parametrize(

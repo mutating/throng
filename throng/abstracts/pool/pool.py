@@ -3,6 +3,7 @@ from queue import Empty, Queue
 from threading import Event, Lock, Thread
 from typing import List, Optional, Union
 
+from throng.abstracts.abstract_manager import AbstractManager
 from throng.abstracts.pool.future import Future
 from throng.abstracts.pool.lazy_runner_creator import LazyCommandRunnerCreator
 from throng.abstracts.pool.runner_protocol import CommandRunnerProtocol

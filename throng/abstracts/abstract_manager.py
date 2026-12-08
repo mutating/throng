@@ -1,7 +1,7 @@
 from abc import ABC, abstractmethod
 from pathlib import Path
 from types import TracebackType
-from typing import List, Optional, Type, Union
+from typing import TYPE_CHECKING, List, Optional, Type, Union
 
 from cantok import AbstractToken, DefaultToken
 from printo import describe_call, not_none
@@ -15,6 +15,9 @@ from throng.errors import (
     InterruptedInstallationError,
     PreparationCommandFailedError,
 )
+
+if TYPE_CHECKING:
+    from throng.abstracts.pool.pool import IsolatePool
 
 
 class ContextIsolateManager:

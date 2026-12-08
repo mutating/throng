@@ -34,7 +34,7 @@ class ProxyManagerWithState(AbstractManager):
         return self.manager.get(state, token=token)
 
     def _get(self, state: bytes, token: AbstractToken = DefaultToken()) -> AbstractIsolate:  # noqa: B008
-        ...  # pragma: no cover
+        raise NotImplementedError('Use get() to create an isolate through the proxy manager.')  # pragma: no cover
 
     def read(self) -> bytes:
         return self.state

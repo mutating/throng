@@ -17,7 +17,7 @@ from throng.errors import (
 )
 
 if TYPE_CHECKING:
-    from throng.abstracts.pool.pool import IsolatePool
+    from throng.abstracts.pool.pool import IsolatePool  # pragma: no cover
 
 
 class ContextIsolateManager:

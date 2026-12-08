@@ -117,7 +117,7 @@ class IsolatePool:
 
                 for thread in self.threads:
                     thread.join()
-                break
+                break  # pragma: no cover (Windows and <py310)
 
             except KeyboardInterrupt as error:
                 if interrupted is None:

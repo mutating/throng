@@ -45,11 +45,12 @@ class IsolatePool:
             self.worker_finished.append(finished)
 
     def run(self, series: Union[str, List[str]]) -> Future:
+        if not series:
+            raise ValueError('Expected a non-empty command string or a non-empty list of commands.')
+
         with self.lock:
             if self.killed:
                 raise IsolatePoolKilledError('Cannot submit commands after isolate pool shutdown has started.')
-            if not series:
-                raise ValueError('Expected a non-empty command string or a non-empty list of commands.')
 
             future = Future(list(series) if isinstance(series, list) else series, [])
             self.queue.put(future)

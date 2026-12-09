@@ -501,7 +501,7 @@ def test_pool_series_shares_one_isolate(tmp_path, reuse, batched):
     prepare = run_python_command("from pathlib import Path; Path('prepared').write_text('ready'); print(Path.cwd())")
     read = run_python_command("from pathlib import Path; p = Path('prepared'); print(Path.cwd()); print(p.read_text() if p.exists() else 'missing')")
 
-    pool = manager.get_pool(size=1, reuse=reuse)
+    pool = manager.pool(size=1, reuse=reuse)
     try:
         if batched:
             series_results, following_results = pool.run_many([[prepare, read], read])
@@ -540,7 +540,7 @@ def test_pool_run_many_rolls_back_after_failed_pytest(tmp_path):
     rollback = run_python_command("from pathlib import Path; Path('mutated').unlink(); print('rolled back')")
     read_state = run_python_command("from pathlib import Path; print(Path('mutated').exists())")
 
-    pool = manager.get_pool(size=1, reuse=True)
+    pool = manager.pool(size=1, reuse=True)
     try:
         series, following = pool.run_many([[apply, run_tests, rollback], read_state])
     finally:

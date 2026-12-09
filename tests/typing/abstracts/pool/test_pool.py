@@ -14,7 +14,7 @@ from throng.extensions.local.manager import LocalManager
 def test_pool_contract(tmp_path: Path) -> None:
     """Check types and runtime outcomes for pool submissions and context entry."""
     manager = LocalManager(tmp_path, None)
-    pool: IsolatePool = manager.get_pool(size=1, reuse=True)
+    pool: IsolatePool = manager.pool(size=1, reuse=True)
     command = shell_join([Path(sys.executable).as_posix(), '-c', 'pass'])
     invalid_commands: List[int] = [42]
 

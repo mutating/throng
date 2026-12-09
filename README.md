@@ -35,6 +35,7 @@ This library provides:
 - [**Isolates and command execution**](#isolates-and-command-execution)
 - [**Managers**](#managers)
 - [**Plugins**](#plugins)
+- [**Error handling**](#error-handling)
 - [**Metadata**](#metadata)
 
 
@@ -382,6 +383,27 @@ manager = managers['plugin_name']
 ```
 
 Once you've installed the plugin and loaded it into your code, you can use it just like any of the built-in plugins. For information on the features of third-party plugins—such as the degree of command isolation or the level of parallelism—please refer to the documentation included with the plugin.
+
+
+## Error handling
+
+An isolate can be lost for reasons unrelated to the command being executed: a virtual machine may be terminated, a network connection may drop, or a worker process may crash. Plugins must not hide such failures or report them as an ordinary unsuccessful command. Instead, every plugin must raise `InfrastructureError` from `throng.errors` whenever an existing isolate is damaged, destroyed, or becomes unreachable while it is being used:
+
+```python
+from throng.errors import InfrastructureError
+
+raise InfrastructureError('The isolate was lost while executing the command.')
+```
+
+A non-zero exit code is a different case: the command did run and produced a result, so the plugin must return that result with `success=False`. `InfrastructureError` means that no trustworthy result can be obtained from this isolate and that the isolate must be replaced. Only this exception triggers automatic recovery; other exceptions are propagated unchanged.
+
+`throng` relies on this distinction to recover automatically. In closed mode, `manager.run()` and `manager.chain()` catch `InfrastructureError`, discard the failed isolate, create a new one, and repeat the operation. By default, the operation is attempted four times—the initial attempt plus three retries—which can be changed with the `infrastructure_retries` argument. If an explicit `state` was passed, retries reuse it; otherwise, the manager reads the source state again. If the error occurs after a result has already been produced—for example, during isolate cleanup—that result is returned instead of executing the command again. Once the retry budget is exhausted, the last `InfrastructureError` is raised to your code.
+
+An isolate pool applies the same rule to each task separately: the failed isolate is discarded and the task is retried on a fresh one within the pool's own `infrastructure_retries` budget (at least one retry, three by default). If the budget is exhausted, the corresponding task fails with the last `InfrastructureError`, while subsequent tasks continue with new isolates. Do not expect data written inside a lost isolate to be preserved: its replacement is created from the state available to the manager or pool, not by recovering the lost isolate.
+
+In open mode, retries are your responsibility. If you obtain an isolate with `manager.get()` and call `isolate.run()` yourself, `InfrastructureError` is not retried automatically: destroy the failed isolate and create a new one from the state before trying again.
+
+Because a retry starts the operation over, a command chain is replayed from its first command rather than resumed from the point of failure. A command may also have produced side effects before the isolate was lost. Write commands so that they are idempotent or can safely be executed more than once when automatic retries are enabled.
 
 
 ## Metadata

@@ -97,7 +97,7 @@ class IsolatePool:
                     task.exception = e
 
                 finally:
-                    task.done = True
+                    task.done.set()
                     self.queue.task_done()
 
             self._isolate_closing_errors[worker_index] = runner_creator.reset()

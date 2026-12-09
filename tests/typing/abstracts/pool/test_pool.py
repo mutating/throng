@@ -2,7 +2,7 @@ import sys
 from pathlib import Path
 from queue import Empty, Queue
 from shlex import join as shell_join
-from typing import List
+from typing import List, Type, Union
 
 import pytest
 
@@ -12,7 +12,7 @@ from throng.extensions.local.manager import LocalManager
 
 @pytest.mark.mypy_testing
 def test_pool_contract(tmp_path: Path) -> None:
-    """Check the pool's types and observe real worker outcomes for valid and invalid commands."""
+    """Check pool types and real outcomes for valid and invalid single and batch submissions."""
     manager = LocalManager(tmp_path, None)
     pool: IsolatePool = manager.get_pool(size=1, reuse=True)
     command = shell_join([Path(sys.executable).as_posix(), '-c', 'pass'])
@@ -34,6 +34,26 @@ def test_pool_contract(tmp_path: Path) -> None:
         reveal_type(series)  # R: throng.abstracts.pool.future.Future
         invalid_series = pool.run(invalid_commands)  # E: [arg-type]
         invalid_single = pool.run(42)  # E: [arg-type]
+
+        from_list = pool.run_many([command, [command, command]])
+        from_generator = pool.run_many(job for job in (command, [command, command]))
+        reveal_type(from_list)  # R: typing.Iterator[builtins.list[throng.abstracts.results.RunResultProtocol]]
+        reveal_type(from_generator)  # R: typing.Iterator[builtins.list[throng.abstracts.results.RunResultProtocol]]
+        for batch in (from_list, from_generator):
+            assert [[result.success for result in group] for group in batch] == [[True], [True, True]]
+
+        with pytest.raises(TypeError):
+            next(pool.run_many(invalid_commands))  # E: [arg-type]
+
+        policies: List[Union[bool, BaseException, Type[BaseException]]] = [
+            True, False, ValueError, ValueError(), SystemExit, SystemExit(),
+        ]
+        for policy in policies:
+            assert [result.success for result in next(pool.run_many([command], exception=policy))] == [True]
+
+        assert [result.success for result in next(pool.run_many([command], exception='invalid'))] == [True]  # E: [arg-type]
+        with pytest.raises(TypeError):
+            pool.run_many([command], False)  # E: [misc]
     finally:
         pool.kill()
 

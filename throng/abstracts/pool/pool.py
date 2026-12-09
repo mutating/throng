@@ -1,7 +1,8 @@
 import sys
+from collections import deque
 from queue import Empty, Queue
 from threading import Event, Lock, Thread
-from typing import Iterable, Iterator, List, Optional, Union
+from typing import Deque, Iterable, Iterator, List, Optional, Type, Union
 
 from throng.abstracts.abstract_manager import AbstractManager
 from throng.abstracts.pool.future import Future
@@ -54,8 +55,17 @@ class IsolatePool:
             self.queue.put(future)
             return future
 
-    def run_many(self, jobs: Iterable[Union[str, List[str]]]) -> Iterator[List[RunResultProtocol]]:
-        ...
+    def run_many(self, jobs: Iterable[Union[str, List[str]]], *, exception: Union[bool, BaseException, Type[BaseException]] = True) -> Iterator[List[RunResultProtocol]]:
+        size = len(self.threads)
+        pending: Deque[Future] = deque()
+
+        for job in jobs:
+            pending.append(self.run(job))
+            if len(pending) == size:
+                yield pending.popleft().wait(exception=exception)
+
+        while pending:
+            yield pending.popleft().wait(exception=exception)
 
     def work(self, runner_creator: LazyCommandRunnerCreator, finished: Event, worker_index: int) -> None:
         try:

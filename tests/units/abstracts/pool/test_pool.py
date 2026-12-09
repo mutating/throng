@@ -1,6 +1,6 @@
 import re
 import sys
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeoutError
 from contextlib import nullcontext
 from functools import partial
 from pathlib import Path
@@ -507,6 +507,218 @@ def test_pool_dispatches_commands_and_series(monkeypatch, tmp_path, method, labe
     assert submitted == commands
     assert isinstance(options['token'], DefaultToken)
     assert options == {'token': options['token'], 'exception': False, 'infrastructure_retries': 0, 'state': b'snapshot'}
+
+
+@pytest.mark.parametrize('close_early', [False, True], ids=['exhaust-input', 'close-early'])
+def test_pool_run_many_submits_lazily_and_yields_in_order(tmp_path, close_early):
+    """Keep a bounded window on each read and finish accepted jobs after the caller stops.
+
+    The source waits for the first command's marker before yielding the second job.
+    Each command writes a marker so accepted and unsubmitted jobs can be distinguished.
+    """
+    executable = Path(sys.executable).as_posix()
+    labels = [('first',), ('prepare', 'test'), ('third',), ('fourth',), ('fifth',), ('sixth',)]
+    commands = [
+        shell_join([executable, '-c', f'from pathlib import Path; Path({label!r}).touch(); print({label!r})'])
+        for group in labels
+        for label in group
+    ]
+    series = [commands[0], commands[1:3], *commands[3:]]
+    consumed = []
+    size = 2
+    read_count = 3 if close_early else len(series)
+    pool = LocalManager(tmp_path, None).get_pool(size=size, reuse=True)
+
+    def jobs():
+        for index, job in enumerate(series):
+            if index == 1:
+                pool.queue.join()
+                assert (tmp_path / 'first').is_file()
+            consumed.append(job)
+            yield job
+
+    try:
+        results = pool.run_many(jobs())
+        assert consumed == []
+        for index, group in enumerate(labels[:read_count]):
+            assert [result.stdout for result in next(results)] == [f'{label}\n' for label in group]
+            assert consumed == series[:index + size]
+
+        if close_early:
+            results.close()
+        else:
+            assert list(results) == []
+
+        pool.queue.join()
+        accepted = read_count + size - 1
+        assert consumed == series[:accepted]
+        assert {path.name for path in tmp_path.iterdir()} == {label for group in labels[:accepted] for label in group}
+
+        again = shell_join([executable, '-c', 'print("again")'])
+        assert [[result.stdout for result in group] for group in pool.run_many([again])] == [['again\n']]
+    finally:
+        pool.kill()
+
+
+@pytest.mark.parametrize('count', [0, 1, 2], ids=['empty', 'short', 'exact-window'])
+def test_pool_run_many_returns_every_result_at_window_boundaries(tmp_path, count):
+    """Yield one result list per job when a ready batch is empty, short or fills the window exactly."""
+    executable = Path(sys.executable).as_posix()
+    jobs = [shell_join([executable, '-c', f'print({index})']) for index in range(count)]
+    pool = LocalManager(tmp_path, None).get_pool(size=2, reuse=True)
+
+    try:
+        assert [[result.stdout for result in group] for group in pool.run_many(jobs)] == [
+            [f'{index}\n'] for index in range(count)
+        ]
+    finally:
+        pool.kill()
+
+
+@pytest.mark.parametrize('second_fails', [False, True], ids=['later-result', 'later-error'])
+def test_pool_run_many_waits_for_input_order_when_second_task_finishes_first(tmp_path, second_fails):
+    """Wait for the first job even when the second already has a result or an error.
+
+    Keep the first worker blocked. Completing a probe submitted after the second
+    worker starts proves that the second worker has published its outcome.
+    """
+    executable = Path(sys.executable).as_posix()
+    first = shell_join([executable, '-c', 'print("first")'])
+    second = shell_join([executable, '-c', 'print("second")'])
+    probe_command = shell_join([executable, '-c', 'pass'])
+    first_started, second_started, release_first = Event(), Event(), Event()
+    failure = RuntimeError('second task failed') if second_fails else None
+
+    class ControlledManager(LocalManager):
+        def run(self, command, **options):
+            if command == first:
+                first_started.set()
+                assert release_first.wait(10)
+            if command == second:
+                second_started.set()
+                if failure is not None:
+                    raise failure
+            return super().run(command, **options)
+
+    pool = ControlledManager(tmp_path, None).get_pool(size=2, reuse=False)
+    results = pool.run_many([first, second])
+    try:
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            first_result = executor.submit(next, results)
+            try:
+                assert first_started.wait(10)
+                assert second_started.wait(10)
+                probe = pool.run(probe_command)
+                assert probe.done.wait(10)
+                assert probe.wait()[0].success
+                with pytest.raises(FutureTimeoutError):
+                    first_result.result(timeout=0.1)
+            finally:
+                release_first.set()
+            assert [result.stdout for result in first_result.result(timeout=10)] == ['first\n']
+
+        if failure is None:
+            assert [result.stdout for result in next(results)] == ['second\n']
+        else:
+            with pytest.raises(RuntimeError, match=match('second task failed')) as caught:
+                next(results)
+            assert caught.value is failure
+        assert list(results) == []
+    finally:
+        pool.kill()
+
+
+@pytest.mark.parametrize('size', [1, 2], ids=['full-window', 'drain'])
+def test_pool_run_many_propagates_task_exception(tmp_path, size):
+    """Raise a worker's preparation error while yielding from a full or partially filled window."""
+    executable = Path(sys.executable).as_posix()
+    prepare = shell_join([executable, '-c', 'raise SystemExit(7)'])
+    command = shell_join([executable, '-c', 'pass'])
+    pool = LocalManager(tmp_path, None, prepare=[prepare]).get_pool(size=size, reuse=True)
+
+    try:
+        with pytest.raises(PreparationCommandFailedError, match=match(PREPARATION_FAILURE_MESSAGE)):
+            next(pool.run_many([command]))
+    finally:
+        pool.kill()
+
+
+@pytest.mark.parametrize('size', [1, 3], ids=['full-window', 'drain'])
+@pytest.mark.parametrize('as_series', [False, True], ids=['single', 'series'])
+@pytest.mark.parametrize('failed', [False, True], ids=['command-result', 'worker-error'])
+@pytest.mark.parametrize(
+    'policy', ['default', 'true', 'false', 'class', 'empty-instance', 'instance', 'base-class', 'base-instance'],
+)
+def test_pool_run_many_applies_exception_policy(tmp_path, size, as_series, failed, policy):
+    """Honor each exception policy and continue after suppressed failures.
+
+    The target job sits between two successes. It is yielded from the full
+    window at size one and while draining at size three. A nonzero command
+    result lets us check that the policy applies only to worker exceptions.
+    """
+    executable = Path(sys.executable).as_posix()
+    before = shell_join([executable, '-c', 'print("before")'])
+    prepare = shell_join([executable, '-c', 'print("prepared")'])
+    target = shell_join([executable, '-c', 'print("target"); raise SystemExit(7)'])
+    after = shell_join([executable, '-c', 'print("after")'])
+    job = [prepare, target] if as_series else target
+    error_type = SystemExit if as_series else RuntimeError
+    failure = error_type('worker failed') if failed else None
+    options = {
+        'default': {},
+        'true': {'exception': True},
+        'false': {'exception': False},
+        'class': {'exception': ValueError},
+        'empty-instance': {'exception': ValueError()},
+        'instance': {'exception': ValueError('replacement')},
+        'base-class': {'exception': SystemExit},
+        'base-instance': {'exception': SystemExit('replacement')},
+    }[policy]
+
+    class FailingIsolate(LocalIsolate):
+        def _run(self, command, **options):
+            if command == target and failure is not None:
+                raise failure
+            return super()._run(command, **options)
+
+    class FailingManager(LocalManager):
+        def _get(self, _state, **_options):
+            return FailingIsolate(self.lock, self.path)
+
+    pool = FailingManager(tmp_path, None).get_pool(size=size, reuse=True)
+    try:
+        results = pool.run_many([before, job, after], **options)
+        assert [result.stdout for result in next(results)] == ['before\n']
+
+        if failure is None:
+            expected = [(True, 0, 'prepared\n')] if as_series else []
+            expected.append((False, 7, 'target\n'))
+            assert [(result.success, result.returncode, result.stdout) for result in next(results)] == expected
+            assert [result.stdout for result in next(results)] == ['after\n']
+        elif policy == 'false':
+            assert next(results) == []
+            assert [result.stdout for result in next(results)] == ['after\n']
+        elif policy in ('default', 'true'):
+            with pytest.raises(error_type, match=match('worker failed')) as caught:
+                next(results)
+            assert caught.value is failure
+        else:
+            replacement = options['exception']
+            if isinstance(replacement, BaseException):
+                expected_type = type(replacement)
+                message = str(replacement)
+            else:
+                expected_type = replacement
+                message = f'An error occurred while executing the command series {job!r}.'
+            with pytest.raises(expected_type, match=match(message)) as caught:
+                next(results)
+            assert type(caught.value) is expected_type
+            assert caught.value.__cause__ is failure
+            if isinstance(replacement, BaseException):
+                assert caught.value is replacement
+        assert list(results) == []
+    finally:
+        pool.kill()
 
 
 @pytest.mark.parametrize('reuse', [True, False])

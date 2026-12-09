@@ -257,6 +257,35 @@ def test_pooled_run_preserves_result_when_cleanup_fails(monkeypatch, tmp_path, r
             assert caught.value is error
 
 
+@pytest.mark.parametrize('body_fails', [False, True], ids=['normal-exit', 'exceptional-exit'])
+def test_pool_context_manager_shuts_down_workers(tmp_path, body_fails):
+    """Return the pool on entry, then drain jobs and clean up on either exit path."""
+    pool = DirectoriesManager(tmp_path).get_pool(size=1, reuse=True)
+    command = shell_join([Path(sys.executable).as_posix(), '-c', 'from pathlib import Path; print(Path.cwd())'])
+    failure = RuntimeError('pool context body failed') if body_fails else None
+    expectation = pytest.raises(RuntimeError, match=match('pool context body failed')) if body_fails else nullcontext()
+
+    try:
+        with expectation as caught, pool as entered:
+            assert entered is pool
+            future = entered.run(command)
+            if failure is not None:
+                raise failure
+
+        if failure is not None:
+            assert caught.value is failure
+        assert pool.killed
+        assert all(not thread.is_alive() for thread in pool.threads)
+        assert future.done.is_set()
+        assert future.exception is None
+        [result] = future.results
+        assert result.success
+        assert not Path(result.stdout.strip()).exists()
+    finally:
+        if not pool.killed:
+            pool.kill()
+
+
 def test_pool_kill_attempts_all_cleanup_and_reports_errors(monkeypatch, tmp_path):
     """Attempt every cleanup and report failures according to the Python version."""
     gate = Barrier(4, timeout=10)

@@ -12,7 +12,7 @@ from throng.extensions.local.manager import LocalManager
 
 @pytest.mark.mypy_testing
 def test_pool_contract(tmp_path: Path) -> None:
-    """Check pool types and real outcomes for valid and invalid single and batch submissions."""
+    """Check types and runtime outcomes for pool submissions and context entry."""
     manager = LocalManager(tmp_path, None)
     pool: IsolatePool = manager.get_pool(size=1, reuse=True)
     command = shell_join([Path(sys.executable).as_posix(), '-c', 'pass'])
@@ -54,8 +54,13 @@ def test_pool_contract(tmp_path: Path) -> None:
         assert [result.success for result in next(pool.run_many([command], exception='invalid'))] == [True]  # E: [arg-type]
         with pytest.raises(TypeError):
             pool.run_many([command], False)  # E: [misc]
+
+        with pool as entered:
+            reveal_type(entered)  # R: throng.abstracts.pool.pool.IsolatePool
+            assert entered is pool
     finally:
-        pool.kill()
+        if not pool.killed:
+            pool.kill()
 
     for future, count in ((single, 1), (series, 2)):
         assert future.done.is_set()

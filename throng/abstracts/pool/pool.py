@@ -2,6 +2,7 @@ import sys
 from collections import deque
 from queue import Empty, Queue
 from threading import Event, Lock, Thread
+from types import TracebackType
 from typing import Deque, Iterable, Iterator, List, Optional, Type, Union
 
 from throng.abstracts.abstract_manager import AbstractManager
@@ -43,6 +44,12 @@ class IsolatePool:
             thread.start()
             self.threads.append(thread)
             self.worker_finished.append(finished)
+
+    def __enter__(self) -> 'IsolatePool':
+        return self
+
+    def __exit__(self, exc_type: Optional[Type[BaseException]], exc_value: Optional[BaseException], traceback: Optional[TracebackType]) -> None:
+        self.kill()
 
     def run(self, series: Union[str, List[str]]) -> Future:
         if not series:

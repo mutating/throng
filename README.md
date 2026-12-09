@@ -395,15 +395,25 @@ from throng.errors import InfrastructureError
 raise InfrastructureError('The isolate was lost while executing the command.')
 ```
 
-A non-zero exit code is a different case: the command did run and produced a result, so the plugin must return that result with `success=False`. `InfrastructureError` means that no trustworthy result can be obtained from this isolate and that the isolate must be replaced. Only this exception triggers automatic recovery; other exceptions are propagated unchanged.
+A non-zero exit code is different: the command did run and produced a result, so the plugin returns it with `success=False`. Only `InfrastructureError` triggers automatic recovery; other exceptions are propagated unchanged.
 
-`throng` relies on this distinction to recover automatically. In closed mode, `manager.run()` and `manager.chain()` catch `InfrastructureError`, discard the failed isolate, create a new one, and repeat the operation. By default, the operation is attempted four times—the initial attempt plus three retries—which can be changed with the `infrastructure_retries` argument. If an explicit `state` was passed, retries reuse it; otherwise, the manager reads the source state again. If the error occurs after a result has already been produced—for example, during isolate cleanup—that result is returned instead of executing the command again. Once the retry budget is exhausted, the last `InfrastructureError` is raised to your code.
+In closed mode, `manager.run()` and `manager.chain()` catch `InfrastructureError`, discard the failed isolate, create a new one, and repeat the operation. The default is three retries after the initial attempt, configurable with `infrastructure_retries` (`0` disables them). An explicit `state` is reused between attempts; otherwise, the source state is read again. A result already produced before the failure—for example, during cleanup—is returned as is. Once the budget is exhausted, the last `InfrastructureError` is raised:
 
-An isolate pool applies the same rule to each task separately: the failed isolate is discarded and the task is retried on a fresh one within the pool's own `infrastructure_retries` budget (at least one retry, three by default). If the budget is exhausted, the corresponding task fails with the last `InfrastructureError`, while subsequent tasks continue with new isolates. Do not expect data written inside a lost isolate to be preserved: its replacement is created from the state available to the manager or pool, not by recovering the lost isolate.
+```python
+# The initial attempt plus up to five retries.
+result = manager.run('make build', infrastructure_retries=5)
+```
 
-In open mode, retries are your responsibility. If you obtain an isolate with `manager.get()` and call `isolate.run()` yourself, `InfrastructureError` is not retried automatically: destroy the failed isolate and create a new one from the state before trying again.
+Each task in an isolate pool has its own `infrastructure_retries` budget (at least one retry, three by default). A failed isolate is discarded and the task is retried on a fresh one; if the budget is exhausted, only that task fails with the last `InfrastructureError`, and subsequent tasks continue. Data written inside a lost isolate is not recovered: its replacement is created from the state available to the pool.
 
-Because a retry starts the operation over, a command chain is replayed from its first command rather than resumed from the point of failure. A command may also have produced side effects before the isolate was lost. Write commands so that they are idempotent or can safely be executed more than once when automatic retries are enabled.
+```python
+# Four workers, each reusing its isolate.
+with manager.pool(size=4, reuse=True, infrastructure_retries=2) as pool:
+    # The initial attempt plus up to two retries for this task.
+    result = pool.run('make build').wait()[0]
+```
+
+In open mode, retries are your responsibility: `manager.get()` and `isolate.run()` do not retry automatically, so discard the failed isolate and create a new one. Because a retry starts over, a chain is replayed from its first command, and commands should tolerate repeated execution since their side effects may already have occurred.
 
 
 ## Metadata

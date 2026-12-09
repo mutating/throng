@@ -92,29 +92,29 @@ def test_scope_rejects_incompatible_arguments(tmp_path: Path) -> None:
 
 
 @pytest.mark.mypy_testing
-def test_manager_get_pool_argument_types(tmp_path: Path) -> None:
+def test_manager_pool_argument_types(tmp_path: Path) -> None:
     """Type-check factory arguments and close every pool constructed at runtime."""
     manager: AbstractManager = LocalManager(tmp_path, None)
 
     with ExitStack() as shutdown:
-        pool = manager.get_pool(size=1, reuse=True, state=b'', infrastructure_retries=2)
+        pool = manager.pool(size=1, reuse=True, state=b'', infrastructure_retries=2)
         shutdown.callback(pool.kill)
         reveal_type(pool)  # R: throng.abstracts.pool.pool.IsolatePool
         assert pool.state == b''
         assert pool.infrastructure_retries == 2
 
-        pool_with_string_reuse = manager.get_pool(size=1, reuse='yes')  # E: [arg-type]
+        pool_with_string_reuse = manager.pool(size=1, reuse='yes')  # E: [arg-type]
         shutdown.callback(pool_with_string_reuse.kill)
         assert pool_with_string_reuse.creators[0].reuse == 'yes'
 
-        pool_with_string_state = manager.get_pool(size=1, reuse=True, state='snapshot')  # E: [arg-type]
+        pool_with_string_state = manager.pool(size=1, reuse=True, state='snapshot')  # E: [arg-type]
         shutdown.callback(pool_with_string_state.kill)
         assert pool_with_string_state.state == 'snapshot'
 
         with pytest.raises(TypeError):
-            manager.get_pool(size='one', reuse=True)  # E: [arg-type]
+            manager.pool(size='one', reuse=True)  # E: [arg-type]
         with pytest.raises(TypeError):
-            manager.get_pool(size=1, reuse=True, infrastructure_retries='two')  # E: [arg-type]
+            manager.pool(size=1, reuse=True, infrastructure_retries='two')  # E: [arg-type]
 
     assert pool.killed
     assert pool_with_string_reuse.killed

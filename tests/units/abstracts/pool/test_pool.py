@@ -1,13 +1,13 @@
 import re
 import sys
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeoutError
 from contextlib import nullcontext
 from functools import partial
 from pathlib import Path
 from queue import Empty, Queue
 from shlex import join as shell_join
 from sqlite3 import connect
-from threading import Barrier, Event, current_thread
+from threading import Barrier, Event, current_thread, get_ident
 
 import pytest
 from cantok import DefaultToken
@@ -68,7 +68,7 @@ def test_pool_validates_before_starting_workers(monkeypatch, tmp_path, reuse, op
 
     parameters = {'size': 1, 'reuse': reuse, **options}
     with pytest.raises(error_type, match=match(message)) as caught:
-        manager.get_pool(**parameters)
+        manager.pool(**parameters)
 
     if read_error is not None:
         assert caught.value is read_error
@@ -77,8 +77,9 @@ def test_pool_validates_before_starting_workers(monkeypatch, tmp_path, reuse, op
 
 @pytest.mark.parametrize('series', ['', []])
 @pytest.mark.parametrize('reuse', [False, True])
-def test_pool_rejects_empty_series(monkeypatch, tmp_path, series, reuse):
-    """Reject empty inputs and close the unused pool without creating an isolate."""
+@pytest.mark.parametrize('closed', [False, True], ids=['open', 'closed'])
+def test_pool_rejects_empty_series(monkeypatch, tmp_path, series, reuse, closed):
+    """Reject empty input before acquiring the admission lock in open and closed pools."""
     manager = DirectoriesManager(tmp_path)
     original_get = manager._get
     created = []
@@ -89,12 +90,21 @@ def test_pool_rejects_empty_series(monkeypatch, tmp_path, series, reuse):
         return isolate
 
     monkeypatch.setattr(manager, '_get', create_isolate)
-    pool = manager.get_pool(size=1, reuse=reuse)
+    trace = LockTraceWrapper(pool_module.Lock())
+    monkeypatch.setattr(pool_module, 'Lock', lambda: trace)
+    pool = manager.pool(size=1, reuse=reuse)
+    if closed:
+        pool.kill()
+
+    caller = get_ident()
+    offset = len(trace.trace)
     try:
         with pytest.raises(ValueError, match=match('Expected a non-empty command string or a non-empty list of commands.')):
             pool.run(series)
+        assert all(event.thread_id != caller for event in trace.trace[offset:])
     finally:
-        pool.kill()
+        if not closed:
+            pool.kill()
     assert created == []
     assert not pool.threads[0].is_alive()
 
@@ -103,7 +113,7 @@ def test_pool_rejects_empty_series(monkeypatch, tmp_path, series, reuse):
 @pytest.mark.parametrize('reuse', [False, True])
 def test_pool_rejects_requests_during_and_after_shutdown(monkeypatch, series, reuse):
     """Report the same shutdown errors while the first kill is pending and after it returns."""
-    pool = LocalManager('.', None).get_pool(size=1, reuse=reuse)
+    pool = LocalManager('.', None).pool(size=1, reuse=reuse)
     entered, release = Event(), Event()
     join_queue = pool.queue.join
 
@@ -167,13 +177,13 @@ def test_pool_reports_setup_failure_message(monkeypatch, tmp_path, setting, caus
 
     monkeypatch.setattr(manager, '_get', create_isolate)
 
-    pool = manager.get_pool(size=1, reuse=reuse)
+    pool = manager.pool(size=1, reuse=reuse)
     try:
         future = pool.run(series)
     finally:
         pool.kill()
 
-    assert future.done
+    assert future.done.is_set()
     assert future.results == []
     assert isinstance(future.exception, error_type)
     assert re.fullmatch(match(message), str(future.exception)) is not None
@@ -221,14 +231,14 @@ def test_pooled_run_preserves_result_when_cleanup_fails(monkeypatch, tmp_path, r
     shutdown = nullcontext()
     if reuse:
         shutdown = pytest.raises(ExceptionGroup if sys.version_info >= (3, 11) else InfrastructureError)
-    pool = manager.get_pool(size=1, reuse=reuse)
+    pool = manager.pool(size=1, reuse=reuse)
     try:
         future = pool.run(commands if chain else commands[0])
     finally:
         with shutdown as caught:
             pool.kill()
 
-    assert future.done
+    assert future.done.is_set()
     assert future.exception is None
     assert [command for command, _ in executions] == commands
     assert len(future.results) == len(commands)
@@ -247,8 +257,46 @@ def test_pooled_run_preserves_result_when_cleanup_fails(monkeypatch, tmp_path, r
             assert caught.value is error
 
 
-def test_pool_kill_attempts_all_cleanup_and_reports_errors(monkeypatch, tmp_path):
-    """Attempt every cleanup and report failures according to the Python version."""
+@pytest.mark.parametrize('error_type', [None, RuntimeError, KeyboardInterrupt], ids=['normal-exit', 'exceptional-exit', 'keyboard-interrupt'])
+def test_pool_context_manager_shuts_down_workers(tmp_path, error_type):
+    """Drain jobs and clean up on exit, preserving any exception raised in the body."""
+    pool = DirectoriesManager(tmp_path).pool(size=1, reuse=True)
+    command = shell_join([Path(sys.executable).as_posix(), '-c', 'from pathlib import Path; print(Path.cwd())'])
+    failure = error_type('pool context body failed') if error_type is not None else None
+    expectation = pytest.raises(error_type, match=match('pool context body failed')) if error_type is not None else nullcontext()
+
+    try:
+        with expectation as caught, pool as entered:
+            assert entered is pool
+            future = entered.run(command)
+            if failure is not None:
+                raise failure
+
+        if failure is not None:
+            assert caught.value is failure
+        assert pool.killed
+        assert all(not thread.is_alive() for thread in pool.threads)
+        assert future.done.is_set()
+        assert future.exception is None
+        [result] = future.results
+        assert result.success
+        assert not Path(result.stdout.strip()).exists()
+    finally:
+        if not pool.killed:
+            pool.kill()
+
+
+@pytest.mark.parametrize(
+    ('use_context', 'body_fails'),
+    [(False, False), (True, False), (True, True)],
+    ids=['direct-kill', 'context-exit', 'context-body-error'],
+)
+def test_pool_kill_attempts_all_cleanup_and_reports_errors(monkeypatch, tmp_path, use_context, body_fails):
+    """Report cleanup failures according to the Python version and preserve any body error.
+
+    The barrier ensures that all three workers have created an isolate before
+    shutdown begins. Two isolates raise after removing their directories.
+    """
     gate = Barrier(4, timeout=10)
     original_run = DirectoriesIsolate._run
 
@@ -257,9 +305,10 @@ def test_pool_kill_attempts_all_cleanup_and_reports_errors(monkeypatch, tmp_path
         return original_run(isolate, command, **options)
 
     monkeypatch.setattr(DirectoriesIsolate, '_run', execute)
-    pool = DirectoriesManager(tmp_path).get_pool(size=3, reuse=True)
+    pool = DirectoriesManager(tmp_path).pool(size=3, reuse=True)
     first_error = InfrastructureError('first cleanup failed')
     second_error = OSError('second cleanup failed')
+    body_error = RuntimeError('pool context body failed') if body_fails else None
     command = shell_join([Path(sys.executable).as_posix(), '-c', "print('finished')"])
     closed = []
     try:
@@ -277,8 +326,12 @@ def test_pool_kill_attempts_all_cleanup_and_reports_errors(monkeypatch, tmp_path
 
             monkeypatch.setattr(isolate, 'kill', close_isolate)
 
-        with pytest.raises(ExceptionGroup if sys.version_info >= (3, 11) else InfrastructureError) as caught:
-            pool.kill()
+        expectation = pytest.raises(ExceptionGroup if sys.version_info >= (3, 11) else InfrastructureError)
+        with expectation as caught, pool if use_context else nullcontext():
+            if body_error is not None:
+                raise body_error
+            if not use_context:
+                pool.kill()
     finally:
         if not pool.killed:
             gate.abort()
@@ -289,12 +342,13 @@ def test_pool_kill_attempts_all_cleanup_and_reports_errors(monkeypatch, tmp_path
         assert re.fullmatch(match('Failed to clean up pool isolates.'), caught.value.message) is not None
     else:
         assert caught.value is first_error
+    assert caught.value.__context__ is body_error
 
     for isolate in isolates:
         assert closed.count(isolate) == 1
         assert not isolate.path.exists()
     for future in futures:
-        assert future.done
+        assert future.done.is_set()
         assert future.exception is None
         assert [result.stdout for result in future.results] == ['finished\n']
 
@@ -327,7 +381,7 @@ def test_pool_kill_defers_keyboard_interrupt(monkeypatch, tmp_path, wait_step, c
         return original_run(isolate, command, **options)
 
     monkeypatch.setattr(DirectoriesIsolate, '_run', execute)
-    pool = DirectoriesManager(tmp_path).get_pool(size=size, reuse=True)
+    pool = DirectoriesManager(tmp_path).pool(size=size, reuse=True)
     command = shell_join([Path(sys.executable).as_posix(), '-c', "print('completed')"])
     error = cleanup_error_type('cleanup failed') if cleanup_error_type is not None else None
     cleaning, release = Event(), Event()
@@ -394,7 +448,7 @@ def test_pool_kill_defers_keyboard_interrupt(monkeypatch, tmp_path, wait_step, c
     assert caught.value is first_interrupt
     assert len(waits) == 3
     for future in futures:
-        assert future.done
+        assert future.done.is_set()
         assert future.exception is None
         assert [result.stdout for result in future.results] == ['completed\n']
     assert all(not worker.is_alive() for worker in pool.threads)
@@ -447,18 +501,18 @@ def test_pool_reports_cleanup_error_during_retry(monkeypatch, tmp_path):
     monkeypatch.setattr(manager, '_get', create_isolate)
     command = shell_join([Path(sys.executable).as_posix(), '-c', "print('next')"])
 
-    pool = manager.get_pool(size=1, reuse=True, infrastructure_retries=1)
+    pool = manager.pool(size=1, reuse=True, infrastructure_retries=1)
     try:
         future = pool.run(command)
         following = pool.run(command)
     finally:
         pool.kill()
 
-    assert future.done
+    assert future.done.is_set()
     assert future.exception is cleanup_error
     assert cleanup_error.__context__ is execution_error
     assert future.results == []
-    assert following.done
+    assert following.done.is_set()
     assert following.exception is None
     assert [result.stdout for result in following.results] == ['next\n']
     assert len(acquisitions) == 2
@@ -488,7 +542,7 @@ def test_pool_dispatches_commands_and_series(monkeypatch, tmp_path, method, labe
 
         monkeypatch.setattr(manager, name, execute)
 
-    pool = manager.get_pool(size=1, reuse=False, state=b'snapshot')
+    pool = manager.pool(size=1, reuse=False, state=b'snapshot')
     try:
         future = pool.run(series)
     finally:
@@ -497,7 +551,7 @@ def test_pool_dispatches_commands_and_series(monkeypatch, tmp_path, method, labe
     assert future.series == series
     if isinstance(series, list):
         assert future.series is not series
-    assert future.done
+    assert future.done.is_set()
     assert future.exception is None
     assert [result.stdout for result in future.results] == [f'{label}\n' for label in labels]
     assert future.results == results
@@ -507,6 +561,258 @@ def test_pool_dispatches_commands_and_series(monkeypatch, tmp_path, method, labe
     assert submitted == commands
     assert isinstance(options['token'], DefaultToken)
     assert options == {'token': options['token'], 'exception': False, 'infrastructure_retries': 0, 'state': b'snapshot'}
+
+
+@pytest.mark.parametrize('close_early', [False, True], ids=['exhaust-input', 'close-early'])
+def test_pool_run_many_submits_lazily_and_yields_in_order(tmp_path, close_early):
+    """Keep a bounded window on each read and finish accepted jobs after the caller stops.
+
+    The source waits for the first command's marker before yielding the second job.
+    Each command writes a marker to a dedicated directory, since subprocess
+    coverage also writes files in the working directory.
+    """
+    markers = tmp_path / 'markers'
+    markers.mkdir()
+    executable = Path(sys.executable).as_posix()
+    labels = [('first',), ('prepare', 'test'), ('third',), ('fourth',), ('fifth',), ('sixth',)]
+    commands = [
+        shell_join([executable, '-c', f'from pathlib import Path; Path({markers.name!r}, {label!r}).touch(); print({label!r})'])
+        for group in labels
+        for label in group
+    ]
+    series = [commands[0], commands[1:3], *commands[3:]]
+    consumed = []
+    size = 2
+    read_count = 3 if close_early else len(series)
+    pool = LocalManager(tmp_path, None).pool(size=size, reuse=True)
+
+    def jobs():
+        for index, job in enumerate(series):
+            if index == 1:
+                pool.queue.join()
+                assert (markers / 'first').is_file()
+            consumed.append(job)
+            yield job
+
+    try:
+        results = pool.run_many(jobs())
+        assert consumed == []
+        for index, group in enumerate(labels[:read_count]):
+            assert [result.stdout for result in next(results)] == [f'{label}\n' for label in group]
+            assert consumed == series[:index + size]
+
+        if close_early:
+            results.close()
+        else:
+            assert list(results) == []
+
+        pool.queue.join()
+        accepted = read_count + size - 1
+        assert consumed == series[:accepted]
+        assert {path.name for path in markers.iterdir()} == {label for group in labels[:accepted] for label in group}
+
+        again = shell_join([executable, '-c', 'print("again")'])
+        assert [[result.stdout for result in group] for group in pool.run_many([again])] == [['again\n']]
+    finally:
+        pool.kill()
+
+
+def test_pool_context_manager_finishes_admitted_jobs_after_batch_break(tmp_path):
+    """Finish admitted jobs on context exit after a break and leave later jobs unread.
+
+    Each command records its isolate directory outside the isolate so the test
+    can check both which jobs ran and whether their isolates were cleaned up.
+    """
+    executable = Path(sys.executable).as_posix()
+    markers = [tmp_path / label for label in ('first', 'second', 'third')]
+    commands = [
+        shell_join([
+            executable, '-c',
+            f'from pathlib import Path; Path({marker.as_posix()!r}).write_text(str(Path.cwd()), encoding="utf-8"); print({marker.name!r})',
+        ])
+        for marker in markers
+    ]
+    jobs = iter(commands)
+    pool = DirectoriesManager(tmp_path).pool(size=2, reuse=True)
+
+    try:
+        with pool as entered:
+            for results in entered.run_many(jobs):
+                assert [result.stdout for result in results] == ['first\n']
+                break
+            else:
+                pytest.fail('The batch did not yield its first result.')
+
+        assert pool.killed
+        assert all(not thread.is_alive() for thread in pool.threads)
+        assert list(jobs) == commands[2:]
+        assert {path.name for path in tmp_path.iterdir()} == {'first', 'second'}
+        for marker in markers[:2]:
+            assert not Path(marker.read_text(encoding='utf-8')).exists()
+    finally:
+        if not pool.killed:
+            pool.kill()
+
+
+@pytest.mark.parametrize('count', [0, 1, 2], ids=['empty', 'short', 'exact-window'])
+def test_pool_run_many_returns_every_result_at_window_boundaries(tmp_path, count):
+    """Yield one result list per job when a ready batch is empty, short or fills the window exactly."""
+    executable = Path(sys.executable).as_posix()
+    jobs = [shell_join([executable, '-c', f'print({index})']) for index in range(count)]
+    pool = LocalManager(tmp_path, None).pool(size=2, reuse=True)
+
+    try:
+        assert [[result.stdout for result in group] for group in pool.run_many(jobs)] == [
+            [f'{index}\n'] for index in range(count)
+        ]
+    finally:
+        pool.kill()
+
+
+@pytest.mark.parametrize('second_fails', [False, True], ids=['later-result', 'later-error'])
+def test_pool_run_many_waits_for_input_order_when_second_task_finishes_first(tmp_path, second_fails):
+    """Wait for the first job even when the second already has a result or an error.
+
+    Keep the first worker blocked. Completing a probe submitted after the second
+    worker starts proves that the second worker has published its outcome.
+    """
+    executable = Path(sys.executable).as_posix()
+    first = shell_join([executable, '-c', 'print("first")'])
+    second = shell_join([executable, '-c', 'print("second")'])
+    probe_command = shell_join([executable, '-c', 'pass'])
+    first_started, second_started, release_first = Event(), Event(), Event()
+    failure = RuntimeError('second task failed') if second_fails else None
+
+    class ControlledManager(LocalManager):
+        def run(self, command, **options):
+            if command == first:
+                first_started.set()
+                assert release_first.wait(10)
+            if command == second:
+                second_started.set()
+                if failure is not None:
+                    raise failure
+            return super().run(command, **options)
+
+    pool = ControlledManager(tmp_path, None).pool(size=2, reuse=False)
+    results = pool.run_many([first, second])
+    try:
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            first_result = executor.submit(next, results)
+            try:
+                assert first_started.wait(10)
+                assert second_started.wait(10)
+                probe = pool.run(probe_command)
+                assert probe.done.wait(10)
+                assert probe.wait()[0].success
+                with pytest.raises(FutureTimeoutError):
+                    first_result.result(timeout=0.1)
+            finally:
+                release_first.set()
+            assert [result.stdout for result in first_result.result(timeout=10)] == ['first\n']
+
+        if failure is None:
+            assert [result.stdout for result in next(results)] == ['second\n']
+        else:
+            with pytest.raises(RuntimeError, match=match('second task failed')) as caught:
+                next(results)
+            assert caught.value is failure
+        assert list(results) == []
+    finally:
+        pool.kill()
+
+
+@pytest.mark.parametrize('size', [1, 2], ids=['full-window', 'drain'])
+def test_pool_run_many_propagates_task_exception(tmp_path, size):
+    """Raise a worker's preparation error while yielding from a full or partially filled window."""
+    executable = Path(sys.executable).as_posix()
+    prepare = shell_join([executable, '-c', 'raise SystemExit(7)'])
+    command = shell_join([executable, '-c', 'pass'])
+    pool = LocalManager(tmp_path, None, prepare=[prepare]).pool(size=size, reuse=True)
+
+    try:
+        with pytest.raises(PreparationCommandFailedError, match=match(PREPARATION_FAILURE_MESSAGE)):
+            next(pool.run_many([command]))
+    finally:
+        pool.kill()
+
+
+@pytest.mark.parametrize('size', [1, 3], ids=['full-window', 'drain'])
+@pytest.mark.parametrize('as_series', [False, True], ids=['single', 'series'])
+@pytest.mark.parametrize('failed', [False, True], ids=['command-result', 'worker-error'])
+@pytest.mark.parametrize(
+    'policy', ['default', 'true', 'false', 'class', 'empty-instance', 'instance', 'base-class', 'base-instance'],
+)
+def test_pool_run_many_applies_exception_policy(tmp_path, size, as_series, failed, policy):
+    """Honor each exception policy and continue after suppressed failures.
+
+    The target job sits between two successes. It is yielded from the full
+    window at size one and while draining at size three. A nonzero command
+    result lets us check that the policy applies only to worker exceptions.
+    """
+    executable = Path(sys.executable).as_posix()
+    before = shell_join([executable, '-c', 'print("before")'])
+    prepare = shell_join([executable, '-c', 'print("prepared")'])
+    target = shell_join([executable, '-c', 'print("target"); raise SystemExit(7)'])
+    after = shell_join([executable, '-c', 'print("after")'])
+    job = [prepare, target] if as_series else target
+    error_type = SystemExit if as_series else RuntimeError
+    failure = error_type('worker failed') if failed else None
+    options = {
+        'default': {},
+        'true': {'exception': True},
+        'false': {'exception': False},
+        'class': {'exception': ValueError},
+        'empty-instance': {'exception': ValueError()},
+        'instance': {'exception': ValueError('replacement')},
+        'base-class': {'exception': SystemExit},
+        'base-instance': {'exception': SystemExit('replacement')},
+    }[policy]
+
+    class FailingIsolate(LocalIsolate):
+        def _run(self, command, **options):
+            if command == target and failure is not None:
+                raise failure
+            return super()._run(command, **options)
+
+    class FailingManager(LocalManager):
+        def _get(self, _state, **_options):
+            return FailingIsolate(self.lock, self.path)
+
+    pool = FailingManager(tmp_path, None).pool(size=size, reuse=True)
+    try:
+        results = pool.run_many([before, job, after], **options)
+        assert [result.stdout for result in next(results)] == ['before\n']
+
+        if failure is None:
+            expected = [(True, 0, 'prepared\n')] if as_series else []
+            expected.append((False, 7, 'target\n'))
+            assert [(result.success, result.returncode, result.stdout) for result in next(results)] == expected
+            assert [result.stdout for result in next(results)] == ['after\n']
+        elif policy == 'false':
+            assert next(results) == []
+            assert [result.stdout for result in next(results)] == ['after\n']
+        elif policy in ('default', 'true'):
+            with pytest.raises(error_type, match=match('worker failed')) as caught:
+                next(results)
+            assert caught.value is failure
+        else:
+            replacement = options['exception']
+            if isinstance(replacement, BaseException):
+                expected_type = type(replacement)
+                message = str(replacement)
+            else:
+                expected_type = replacement
+                message = f'An error occurred while executing the command series {job!r}.'
+            with pytest.raises(expected_type, match=match(message)) as caught:
+                next(results)
+            assert type(caught.value) is expected_type
+            assert caught.value.__cause__ is failure
+            if isinstance(replacement, BaseException):
+                assert caught.value is replacement
+        assert list(results) == []
+    finally:
+        pool.kill()
 
 
 @pytest.mark.parametrize('reuse', [True, False])
@@ -555,13 +861,13 @@ def test_pool_retries_isolate_acquisition(monkeypatch, tmp_path, reuse, series, 
 
     monkeypatch.setattr(manager, '_get', create_isolate)
 
-    pool = manager.get_pool(size=1, reuse=reuse, state=snapshot, infrastructure_retries=2)
+    pool = manager.pool(size=1, reuse=reuse, state=snapshot, infrastructure_retries=2)
     try:
         future = pool.run(commands[0] if method == 'run' else list(commands))
     finally:
         pool.kill()
 
-    assert future.done
+    assert future.done.is_set()
     assert [state for state, _ in attempts] == [snapshot] * (failure_count + int(recovers))
     if recovers:
         assert future.exception is None
@@ -633,14 +939,14 @@ def test_pool_runs_parallel_jobs_with_expected_reuse(monkeypatch, tmp_path, reus
     monkeypatch.setattr(manager, '_get', create_isolate)
     monkeypatch.setattr(DirectoriesIsolate, '_run', execute)
     monkeypatch.setattr(DirectoriesIsolate, 'kill', close)
-    pool = manager.get_pool(size=2, reuse=reuse)
+    pool = manager.pool(size=2, reuse=reuse)
     try:
         futures = [pool.run(command) for command in commands]
         assert started['first'].wait(10)
         assert started['second'].wait(10)
         assert not started['third'].is_set()
         assert not started['fourth'].is_set()
-        assert all(not future.done for future in futures)
+        assert all(not future.done.is_set() for future in futures)
 
         for previous, following in (('second', 'third'), ('first', 'fourth')):
             release[previous].set()
@@ -668,7 +974,7 @@ def test_pool_runs_parallel_jobs_with_expected_reuse(monkeypatch, tmp_path, reus
         assert not isolate.path.exists()
         assert closed.count(isolate) == 1
     for label, future in zip(labels, futures):
-        assert future.done
+        assert future.done.is_set()
         assert future.exception is None
         assert len(future.results) == 1
         assert future.results[0].success
@@ -725,7 +1031,7 @@ def test_pool_uses_initial_snapshot(monkeypatch, tmp_path, reuse, source):
 
     monkeypatch.setattr(manager, 'read', read_state)
     monkeypatch.setattr(manager, '_get', create_isolate)
-    pool = manager.get_pool(size=1, reuse=reuse, state=state, infrastructure_retries=1)
+    pool = manager.pool(size=1, reuse=reuse, state=state, infrastructure_retries=1)
     try:
         assert len(reads) == (1 if state is None else 0)
         assert acquisitions == []
@@ -740,7 +1046,7 @@ def test_pool_uses_initial_snapshot(monkeypatch, tmp_path, reuse, source):
     assert [actual for _, actual in acquisitions] == [snapshot] * (2 if reuse else 3)
     expected = 'original\n' if directories else 'local\n'
     for future in (first, second):
-        assert future.done
+        assert future.done.is_set()
         assert future.exception is None
         assert [result.stdout for result in future.results] == [expected]
         assert future.results[0].success
@@ -771,7 +1077,7 @@ def test_pool_copies_queued_series(monkeypatch, tmp_path):
         return result
 
     monkeypatch.setattr(LocalIsolate, '_run', execute)
-    pool = manager.get_pool(size=1, reuse=True)
+    pool = manager.pool(size=1, reuse=True)
     try:
         first = pool.run(blocking)
         assert started.wait(10)
@@ -779,7 +1085,7 @@ def test_pool_copies_queued_series(monkeypatch, tmp_path):
         commands[:] = [shell_join([python, '-c', "print('changed')"])]
 
         assert queued.series == original_commands
-        assert not queued.done
+        assert not queued.done.is_set()
         assert queued.exception is None
         assert queued.results == []
         assert first.results is not queued.results
@@ -789,10 +1095,10 @@ def test_pool_copies_queued_series(monkeypatch, tmp_path):
         pool.kill()
 
     assert actual_commands == [blocking, *original_commands]
-    assert first.done
+    assert first.done.is_set()
     assert first.exception is None
     assert first.results[0] is completed[0]
-    assert queued.done
+    assert queued.done.is_set()
     assert queued.exception is None
     assert [result.stdout for result in queued.results] == ['A\n', 'B\n']
     assert all(actual is expected for actual, expected in zip(queued.results, completed[1:]))
@@ -806,7 +1112,7 @@ def test_pool_rechecks_queue_after_empty(monkeypatch, tmp_path, shutdown):
         "from pathlib import Path; p = Path('executions'); p.write_text((p.read_text() if p.exists() else '') + 'run' + chr(10)); print('completed')",
     ])
     manager = LocalManager(tmp_path, None)
-    pool = manager.get_pool(size=1, reuse=True)
+    pool = manager.pool(size=1, reuse=True)
     empty, deliver, draining, acknowledged = Event(), Event(), Event(), Event()
     get, join, task_done = pool.queue.get, pool.queue.join, pool.queue.task_done
 
@@ -849,7 +1155,7 @@ def test_pool_rechecks_queue_after_empty(monkeypatch, tmp_path, shutdown):
             if not pool.killed:
                 pool.kill()
 
-    assert future.done
+    assert future.done.is_set()
     assert future.exception is None
     assert [result.stdout for result in future.results] == ['completed\n']
     assert (tmp_path / 'executions').read_text() == 'run\n'
@@ -875,7 +1181,7 @@ def test_pool_waits_on_an_empty_queue_without_polling(monkeypatch, tmp_path):
     monkeypatch.setattr(jobs, 'get', receive)
     monkeypatch.setattr(pool_module, 'Queue', lambda: jobs)
     command = shell_join([Path(sys.executable).as_posix(), '-c', "print('ready')"])
-    pool = LocalManager(tmp_path, None).get_pool(size=1, reuse=True)
+    pool = LocalManager(tmp_path, None).pool(size=1, reuse=True)
     try:
         assert first_read.wait(10)
         [(blocking, timeout)] = requests
@@ -886,7 +1192,7 @@ def test_pool_waits_on_an_empty_queue_without_polling(monkeypatch, tmp_path):
     finally:
         pool.kill()
 
-    assert future.done
+    assert future.done.is_set()
     assert future.exception is None
     assert [result.stdout for result in future.results] == ['ready\n']
 
@@ -915,13 +1221,13 @@ def test_pool_closes_isolate_on_its_owning_worker(monkeypatch, tmp_path):
 
     monkeypatch.setattr(manager, '_get', open_isolate)
     command = shell_join([Path(sys.executable).as_posix(), '-c', "print('completed')"])
-    pool = manager.get_pool(size=1, reuse=True)
+    pool = manager.pool(size=1, reuse=True)
     try:
         future = pool.run(command)
     finally:
         pool.kill()
 
-    assert future.done
+    assert future.done.is_set()
     assert future.exception is None
     assert [result.stdout for result in future.results] == ['completed\n']
     [(isolate, owner)] = opened
@@ -937,7 +1243,7 @@ def test_pool_accepts_job_atomically_with_shutdown(monkeypatch, tmp_path):
         "from pathlib import Path; p = Path('executions'); p.write_text((p.read_text() if p.exists() else '') + 'run' + chr(10)); print('completed')",
     ])
     manager = LocalManager(tmp_path, None)
-    pool = manager.get_pool(size=1, reuse=True)
+    pool = manager.pool(size=1, reuse=True)
     trace = LockTraceWrapper(pool.lock)
     monkeypatch.setattr(pool, 'lock', trace)
     putting, release_put, stopping = Event(), Event(), Event()
@@ -982,7 +1288,7 @@ def test_pool_accepts_job_atomically_with_shutdown(monkeypatch, tmp_path):
     assert trace.was_event_locked('enqueue-future')
     assert len(accepted) == 1
     assert accepted[0] is future
-    assert future.done
+    assert future.done.is_set()
     assert future.exception is None
     assert [result.stdout for result in future.results] == ['completed\n']
     assert (tmp_path / 'executions').read_text() == 'run\n'
@@ -1035,7 +1341,7 @@ def test_pool_retries_running_task(monkeypatch, tmp_path, reuse, series, recover
         return isolate
 
     monkeypatch.setattr(manager, '_get', create_isolate)
-    pool = manager.get_pool(size=1, reuse=reuse, state=snapshot, infrastructure_retries=1)
+    pool = manager.pool(size=1, reuse=reuse, state=snapshot, infrastructure_retries=1)
     try:
         future = pool.run(commands[0] if isinstance(series, str) else commands)
         if not recovers:
@@ -1043,7 +1349,7 @@ def test_pool_retries_running_task(monkeypatch, tmp_path, reuse, series, recover
     finally:
         pool.kill()
 
-    assert future.done
+    assert future.done.is_set()
     assert executions[0] == commands[:2]
     assert executions[1] == (commands if recovers else commands[:2])
     if recovers:
@@ -1053,7 +1359,7 @@ def test_pool_retries_running_task(monkeypatch, tmp_path, reuse, series, recover
     else:
         assert future.exception is last_error
         assert future.results == []
-        assert following.done
+        assert following.done.is_set()
         assert following.exception is None
         assert [result.stdout for result in following.results] == ['next task\n']
         assert following.results[0] is results[3][0]
@@ -1098,7 +1404,7 @@ def test_pool_publishes_task_outcome(monkeypatch, tmp_path, reuse, error_type): 
         return isolate
 
     monkeypatch.setattr(manager, '_get', create_isolate)
-    pool = manager.get_pool(size=1, reuse=reuse)
+    pool = manager.pool(size=1, reuse=reuse)
     acknowledged = Event()
     task_done = pool.queue.task_done
 
@@ -1110,7 +1416,7 @@ def test_pool_publishes_task_outcome(monkeypatch, tmp_path, reuse, error_type): 
     try:
         first = pool.run([first_command, second_command])
         assert acknowledged.wait(10)
-        assert first.done
+        assert first.done.is_set()
         assert first.exception is failure
         if failure is None:
             assert len(first.results) == 2
@@ -1128,7 +1434,7 @@ def test_pool_publishes_task_outcome(monkeypatch, tmp_path, reuse, error_type): 
     finally:
         pool.kill()
 
-    assert next_future.done
+    assert next_future.done.is_set()
     assert next_future.exception is None
     assert next_future.results == [returned[next_command]]
     assert next_future.results[0].stdout == 'next\n'
@@ -1140,12 +1446,15 @@ def test_pool_publishes_task_outcome(monkeypatch, tmp_path, reuse, error_type): 
         assert closed.count(isolate) == 1
 
 
-@pytest.mark.parametrize('operation', ['read-flag', 'validate-series', 'classify-series', 'copy-series', 'construct-future'])
-def test_pool_run_performs_submission_operation_under_lock(monkeypatch, tmp_path, operation):
-    """Read state, inspect and copy the commands, and build the future under the admission lock."""
+@pytest.mark.parametrize(
+    ('operation', 'under_lock'),
+    [('read-flag', True), ('validate-series', False), ('classify-series', True), ('copy-series', True), ('construct-future', True)],
+)
+def test_pool_run_locks_admission_operations(monkeypatch, tmp_path, operation, under_lock):
+    """Validate the input before locking and hold the admission lock through submission."""
     trace = LockTraceWrapper(pool_module.Lock())
     monkeypatch.setattr(pool_module, 'Lock', lambda: trace)
-    pool = LocalManager(tmp_path, None).get_pool(size=1, reuse=True)
+    pool = LocalManager(tmp_path, None).pool(size=1, reuse=True)
     caller = current_thread()
     command = shell_join([Path(sys.executable).as_posix(), '-c', 'pass'])
 
@@ -1184,10 +1493,10 @@ def test_pool_run_performs_submission_operation_under_lock(monkeypatch, tmp_path
     finally:
         pool.kill()
 
-    assert trace.was_event_locked(operation)
+    assert trace.was_event_locked(operation) is under_lock
     assert future.series == [command]
     assert future.series is not series
-    assert future.done
+    assert future.done.is_set()
     assert future.exception is None
     assert len(future.results) == 1
     assert future.results[0].success
@@ -1198,7 +1507,6 @@ def test_pool_run_performs_submission_operation_under_lock(monkeypatch, tmp_path
     'rejection',
     [
         pytest.param(('run-closed', IsolatePoolKilledError, 'Cannot submit commands after isolate pool shutdown has started.'), id='run-closed'),
-        pytest.param(('run-empty', ValueError, 'Expected a non-empty command string or a non-empty list of commands.'), id='run-empty'),
         pytest.param(('kill-again', CannotKillAgainError, 'Shutdown has already been requested for this isolate pool.'), id='kill-again'),
     ],
 )
@@ -1214,23 +1522,18 @@ def test_pool_rejects_operation_under_lock(monkeypatch, tmp_path, rejection, ope
 
     trace = RejectionTrace(pool_module.Lock())
     monkeypatch.setattr(pool_module, 'Lock', lambda: trace)
-    pool = LocalManager(tmp_path, None).get_pool(size=1, reuse=True)
-    if case != 'run-empty':
-        pool.kill()
-    reject = pool.kill if case == 'kill-again' else partial(pool.run, [])
+    pool = LocalManager(tmp_path, None).pool(size=1, reuse=True)
+    pool.kill()
+    reject = pool.kill if case == 'kill-again' else partial(pool.run, 'command')
 
     def create_error(*args):
         trace.notify('construct-rejection')
         return error_type(*args)
 
-    try:
-        with monkeypatch.context() as observe:
-            observe.setattr(pool_module, error_type.__name__, create_error, raising=False)
-            with pytest.raises(error_type, match=match(message)):
-                reject()
-    finally:
-        if case == 'run-empty':
-            pool.kill()
+    with monkeypatch.context() as observe:
+        observe.setattr(pool_module, error_type.__name__, create_error, raising=False)
+        with pytest.raises(error_type, match=match(message)):
+            reject()
 
     assert trace.was_event_locked(operation)
 
@@ -1240,7 +1543,7 @@ def test_pool_worker_checks_shutdown_under_lock(monkeypatch, tmp_path, operation
     """After Empty, have the real worker read the flag and inspect the queue under one lock."""
     trace = LockTraceWrapper(pool_module.Lock())
     monkeypatch.setattr(pool_module, 'Lock', lambda: trace)
-    pool = LocalManager(tmp_path, None).get_pool(size=1, reuse=True)
+    pool = LocalManager(tmp_path, None).pool(size=1, reuse=True)
     caller = current_thread()
     empty = pool.queue.empty
 
@@ -1270,7 +1573,7 @@ def test_pool_kill_updates_shutdown_state_under_lock(monkeypatch, tmp_path, oper
     """Read the old shutdown flag and publish the new value under the pool lock."""
     trace = LockTraceWrapper(pool_module.Lock())
     monkeypatch.setattr(pool_module, 'Lock', lambda: trace)
-    pool = LocalManager(tmp_path, None).get_pool(size=1, reuse=True)
+    pool = LocalManager(tmp_path, None).pool(size=1, reuse=True)
     caller = current_thread()
     wait = pool.worker_finished[0].wait
 

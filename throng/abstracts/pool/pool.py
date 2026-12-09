@@ -1,12 +1,15 @@
 import sys
+from collections import deque
 from queue import Empty, Queue
 from threading import Event, Lock, Thread
-from typing import List, Optional, Union
+from types import TracebackType
+from typing import Deque, Iterable, Iterator, List, Optional, Type, Union
 
 from throng.abstracts.abstract_manager import AbstractManager
 from throng.abstracts.pool.future import Future
 from throng.abstracts.pool.lazy_runner_creator import LazyCommandRunnerCreator
 from throng.abstracts.pool.runner_protocol import CommandRunnerProtocol
+from throng.abstracts.results import RunResultProtocol
 from throng.errors import (
     CannotKillAgainError,
     InfrastructureError,
@@ -42,16 +45,35 @@ class IsolatePool:
             self.threads.append(thread)
             self.worker_finished.append(finished)
 
+    def __enter__(self) -> 'IsolatePool':
+        return self
+
+    def __exit__(self, exc_type: Optional[Type[BaseException]], exc_value: Optional[BaseException], traceback: Optional[TracebackType]) -> None:
+        self.kill()
+
     def run(self, series: Union[str, List[str]]) -> Future:
+        if not series:
+            raise ValueError('Expected a non-empty command string or a non-empty list of commands.')
+
         with self.lock:
             if self.killed:
                 raise IsolatePoolKilledError('Cannot submit commands after isolate pool shutdown has started.')
-            if not series:
-                raise ValueError('Expected a non-empty command string or a non-empty list of commands.')
 
             future = Future(list(series) if isinstance(series, list) else series, [])
             self.queue.put(future)
             return future
+
+    def run_many(self, jobs: Iterable[Union[str, List[str]]], *, exception: Union[bool, BaseException, Type[BaseException]] = True) -> Iterator[List[RunResultProtocol]]:
+        size = len(self.threads)
+        pending: Deque[Future] = deque()
+
+        for job in jobs:
+            pending.append(self.run(job))
+            if len(pending) == size:
+                yield pending.popleft().wait(exception=exception)
+
+        while pending:
+            yield pending.popleft().wait(exception=exception)
 
     def work(self, runner_creator: LazyCommandRunnerCreator, finished: Event, worker_index: int) -> None:
         try:
@@ -93,7 +115,7 @@ class IsolatePool:
                     task.exception = e
 
                 finally:
-                    task.done = True
+                    task.done.set()
                     self.queue.task_done()
 
             self._isolate_closing_errors[worker_index] = runner_creator.reset()

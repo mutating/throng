@@ -494,33 +494,64 @@ def test_prepare_finishes_in_order_before_use(
 
 
 @pytest.mark.parametrize('reuse', [False, True])
-def test_pool_series_shares_one_isolate(tmp_path, reuse):
-    """Share files within a series and retain them between tasks only when reusing the isolate."""
+@pytest.mark.parametrize('batched', [False, True], ids=['run', 'run-many'])
+def test_pool_series_shares_one_isolate(tmp_path, reuse, batched):
+    """Share files within a series and carry them across jobs when the pool reuses the isolate."""
     manager = directories(tmp_path)
     prepare = run_python_command("from pathlib import Path; Path('prepared').write_text('ready'); print(Path.cwd())")
     read = run_python_command("from pathlib import Path; p = Path('prepared'); print(Path.cwd()); print(p.read_text() if p.exists() else 'missing')")
 
-    pool = manager.get_pool(size=1, reuse=reuse)
+    pool = manager.pool(size=1, reuse=reuse)
     try:
-        future = pool.run([prepare, read])
-        following = pool.run(read)
+        if batched:
+            series_results, following_results = pool.run_many([[prepare, read], read])
+        else:
+            future = pool.run([prepare, read])
+            following = pool.run(read)
+            pool.queue.join()
+            assert future.done.is_set()
+            assert future.exception is None
+            assert following.done.is_set()
+            assert following.exception is None
+            series_results, following_results = future.results, following.results
     finally:
         pool.kill()
 
-    assert future.done
-    assert future.exception is None
-    assert [result.success for result in future.results] == [True, True]
-    directory = future.results[0].stdout.strip()
-    assert future.results[1].stdout.splitlines() == [directory, 'ready']
-    assert following.done
-    assert following.exception is None
-    assert len(following.results) == 1
-    assert following.results[0].success
-    following_directory, contents = following.results[0].stdout.splitlines()
+    assert [result.success for result in series_results] == [True, True]
+    directory = series_results[0].stdout.strip()
+    assert series_results[1].stdout.splitlines() == [directory, 'ready']
+    assert [result.success for result in following_results] == [True]
+    following_directory, contents = following_results[0].stdout.splitlines()
     assert contents == ('ready' if reuse else 'missing')
     assert (following_directory == directory) is reuse
     assert not Path(directory).exists()
     assert not Path(following_directory).exists()
+
+
+def test_pool_run_many_rolls_back_after_failed_pytest(tmp_path):
+    """Return pytest's nonzero exit code and run rollback before the next job reuses the isolate."""
+    (tmp_path / 'test_mutant.py').write_text(
+        "from pathlib import Path\n\ndef test_original_state():\n    assert not Path('mutated').exists()\n",
+        encoding='utf-8',
+    )
+    manager = directories(tmp_path)
+    apply = run_python_command("from pathlib import Path; Path('mutated').touch()")
+    run_tests = shlex.join([Path(sys.executable).as_posix(), '-m', 'pytest', '-q', '--color=no', 'test_mutant.py'])
+    rollback = run_python_command("from pathlib import Path; Path('mutated').unlink(); print('rolled back')")
+    read_state = run_python_command("from pathlib import Path; print(Path('mutated').exists())")
+
+    pool = manager.pool(size=1, reuse=True)
+    try:
+        series, following = pool.run_many([[apply, run_tests, rollback], read_state])
+    finally:
+        pool.kill()
+
+    assert [result.success for result in series] == [True, False, True]
+    assert [result.returncode for result in series] == [0, 1, 0]
+    assert 'test_original_state' in series[1].stdout
+    assert series[2].stdout == 'rolled back\n'
+    assert [result.success for result in following] == [True]
+    assert following[0].stdout == 'False\n'
 
 
 def test_prepare_runs_for_each_new_isolate(tmp_path, builtin_plugin_name, recorded_executions):

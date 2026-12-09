@@ -38,7 +38,7 @@ throng = import_module('throng')
 if first_import == 'throng':
     assert pool_module not in sys.modules
 
-pool = throng.local('.').get_pool(size=1, reuse=True, state=b'')
+pool = throng.local('.').pool(size=1, reuse=True, state=b'')
 try:
     assert isinstance(pool, import_module(pool_module).IsolatePool)
 finally:

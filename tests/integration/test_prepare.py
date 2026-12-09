@@ -507,12 +507,12 @@ def test_pool_series_shares_one_isolate(tmp_path, reuse):
     finally:
         pool.kill()
 
-    assert future.done
+    assert future.done.is_set()
     assert future.exception is None
     assert [result.success for result in future.results] == [True, True]
     directory = future.results[0].stdout.strip()
     assert future.results[1].stdout.splitlines() == [directory, 'ready']
-    assert following.done
+    assert following.done.is_set()
     assert following.exception is None
     assert len(following.results) == 1
     assert following.results[0].success

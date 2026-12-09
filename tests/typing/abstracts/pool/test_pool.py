@@ -38,10 +38,10 @@ def test_pool_contract(tmp_path: Path) -> None:
         pool.kill()
 
     for future, count in ((single, 1), (series, 2)):
-        assert future.done
+        assert future.done.is_set()
         assert future.exception is None
         assert [result.success for result in future.results] == [True] * count
     for future in (invalid_series, invalid_single):
-        assert future.done
+        assert future.done.is_set()
         assert isinstance(future.exception, TypeError)
         assert future.results == []

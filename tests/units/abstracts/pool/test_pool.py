@@ -173,7 +173,7 @@ def test_pool_reports_setup_failure_message(monkeypatch, tmp_path, setting, caus
     finally:
         pool.kill()
 
-    assert future.done
+    assert future.done.is_set()
     assert future.results == []
     assert isinstance(future.exception, error_type)
     assert re.fullmatch(match(message), str(future.exception)) is not None
@@ -228,7 +228,7 @@ def test_pooled_run_preserves_result_when_cleanup_fails(monkeypatch, tmp_path, r
         with shutdown as caught:
             pool.kill()
 
-    assert future.done
+    assert future.done.is_set()
     assert future.exception is None
     assert [command for command, _ in executions] == commands
     assert len(future.results) == len(commands)
@@ -294,7 +294,7 @@ def test_pool_kill_attempts_all_cleanup_and_reports_errors(monkeypatch, tmp_path
         assert closed.count(isolate) == 1
         assert not isolate.path.exists()
     for future in futures:
-        assert future.done
+        assert future.done.is_set()
         assert future.exception is None
         assert [result.stdout for result in future.results] == ['finished\n']
 
@@ -394,7 +394,7 @@ def test_pool_kill_defers_keyboard_interrupt(monkeypatch, tmp_path, wait_step, c
     assert caught.value is first_interrupt
     assert len(waits) == 3
     for future in futures:
-        assert future.done
+        assert future.done.is_set()
         assert future.exception is None
         assert [result.stdout for result in future.results] == ['completed\n']
     assert all(not worker.is_alive() for worker in pool.threads)
@@ -454,11 +454,11 @@ def test_pool_reports_cleanup_error_during_retry(monkeypatch, tmp_path):
     finally:
         pool.kill()
 
-    assert future.done
+    assert future.done.is_set()
     assert future.exception is cleanup_error
     assert cleanup_error.__context__ is execution_error
     assert future.results == []
-    assert following.done
+    assert following.done.is_set()
     assert following.exception is None
     assert [result.stdout for result in following.results] == ['next\n']
     assert len(acquisitions) == 2
@@ -497,7 +497,7 @@ def test_pool_dispatches_commands_and_series(monkeypatch, tmp_path, method, labe
     assert future.series == series
     if isinstance(series, list):
         assert future.series is not series
-    assert future.done
+    assert future.done.is_set()
     assert future.exception is None
     assert [result.stdout for result in future.results] == [f'{label}\n' for label in labels]
     assert future.results == results
@@ -561,7 +561,7 @@ def test_pool_retries_isolate_acquisition(monkeypatch, tmp_path, reuse, series, 
     finally:
         pool.kill()
 
-    assert future.done
+    assert future.done.is_set()
     assert [state for state, _ in attempts] == [snapshot] * (failure_count + int(recovers))
     if recovers:
         assert future.exception is None
@@ -640,7 +640,7 @@ def test_pool_runs_parallel_jobs_with_expected_reuse(monkeypatch, tmp_path, reus
         assert started['second'].wait(10)
         assert not started['third'].is_set()
         assert not started['fourth'].is_set()
-        assert all(not future.done for future in futures)
+        assert all(not future.done.is_set() for future in futures)
 
         for previous, following in (('second', 'third'), ('first', 'fourth')):
             release[previous].set()
@@ -668,7 +668,7 @@ def test_pool_runs_parallel_jobs_with_expected_reuse(monkeypatch, tmp_path, reus
         assert not isolate.path.exists()
         assert closed.count(isolate) == 1
     for label, future in zip(labels, futures):
-        assert future.done
+        assert future.done.is_set()
         assert future.exception is None
         assert len(future.results) == 1
         assert future.results[0].success
@@ -740,7 +740,7 @@ def test_pool_uses_initial_snapshot(monkeypatch, tmp_path, reuse, source):
     assert [actual for _, actual in acquisitions] == [snapshot] * (2 if reuse else 3)
     expected = 'original\n' if directories else 'local\n'
     for future in (first, second):
-        assert future.done
+        assert future.done.is_set()
         assert future.exception is None
         assert [result.stdout for result in future.results] == [expected]
         assert future.results[0].success
@@ -779,7 +779,7 @@ def test_pool_copies_queued_series(monkeypatch, tmp_path):
         commands[:] = [shell_join([python, '-c', "print('changed')"])]
 
         assert queued.series == original_commands
-        assert not queued.done
+        assert not queued.done.is_set()
         assert queued.exception is None
         assert queued.results == []
         assert first.results is not queued.results
@@ -789,10 +789,10 @@ def test_pool_copies_queued_series(monkeypatch, tmp_path):
         pool.kill()
 
     assert actual_commands == [blocking, *original_commands]
-    assert first.done
+    assert first.done.is_set()
     assert first.exception is None
     assert first.results[0] is completed[0]
-    assert queued.done
+    assert queued.done.is_set()
     assert queued.exception is None
     assert [result.stdout for result in queued.results] == ['A\n', 'B\n']
     assert all(actual is expected for actual, expected in zip(queued.results, completed[1:]))
@@ -849,7 +849,7 @@ def test_pool_rechecks_queue_after_empty(monkeypatch, tmp_path, shutdown):
             if not pool.killed:
                 pool.kill()
 
-    assert future.done
+    assert future.done.is_set()
     assert future.exception is None
     assert [result.stdout for result in future.results] == ['completed\n']
     assert (tmp_path / 'executions').read_text() == 'run\n'
@@ -886,7 +886,7 @@ def test_pool_waits_on_an_empty_queue_without_polling(monkeypatch, tmp_path):
     finally:
         pool.kill()
 
-    assert future.done
+    assert future.done.is_set()
     assert future.exception is None
     assert [result.stdout for result in future.results] == ['ready\n']
 
@@ -921,7 +921,7 @@ def test_pool_closes_isolate_on_its_owning_worker(monkeypatch, tmp_path):
     finally:
         pool.kill()
 
-    assert future.done
+    assert future.done.is_set()
     assert future.exception is None
     assert [result.stdout for result in future.results] == ['completed\n']
     [(isolate, owner)] = opened
@@ -982,7 +982,7 @@ def test_pool_accepts_job_atomically_with_shutdown(monkeypatch, tmp_path):
     assert trace.was_event_locked('enqueue-future')
     assert len(accepted) == 1
     assert accepted[0] is future
-    assert future.done
+    assert future.done.is_set()
     assert future.exception is None
     assert [result.stdout for result in future.results] == ['completed\n']
     assert (tmp_path / 'executions').read_text() == 'run\n'
@@ -1043,7 +1043,7 @@ def test_pool_retries_running_task(monkeypatch, tmp_path, reuse, series, recover
     finally:
         pool.kill()
 
-    assert future.done
+    assert future.done.is_set()
     assert executions[0] == commands[:2]
     assert executions[1] == (commands if recovers else commands[:2])
     if recovers:
@@ -1053,7 +1053,7 @@ def test_pool_retries_running_task(monkeypatch, tmp_path, reuse, series, recover
     else:
         assert future.exception is last_error
         assert future.results == []
-        assert following.done
+        assert following.done.is_set()
         assert following.exception is None
         assert [result.stdout for result in following.results] == ['next task\n']
         assert following.results[0] is results[3][0]
@@ -1110,7 +1110,7 @@ def test_pool_publishes_task_outcome(monkeypatch, tmp_path, reuse, error_type): 
     try:
         first = pool.run([first_command, second_command])
         assert acknowledged.wait(10)
-        assert first.done
+        assert first.done.is_set()
         assert first.exception is failure
         if failure is None:
             assert len(first.results) == 2
@@ -1128,7 +1128,7 @@ def test_pool_publishes_task_outcome(monkeypatch, tmp_path, reuse, error_type): 
     finally:
         pool.kill()
 
-    assert next_future.done
+    assert next_future.done.is_set()
     assert next_future.exception is None
     assert next_future.results == [returned[next_command]]
     assert next_future.results[0].stdout == 'next\n'
@@ -1187,7 +1187,7 @@ def test_pool_run_performs_submission_operation_under_lock(monkeypatch, tmp_path
     assert trace.was_event_locked(operation)
     assert future.series == [command]
     assert future.series is not series
-    assert future.done
+    assert future.done.is_set()
     assert future.exception is None
     assert len(future.results) == 1
     assert future.results[0].success

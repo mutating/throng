@@ -568,12 +568,15 @@ def test_pool_run_many_submits_lazily_and_yields_in_order(tmp_path, close_early)
     """Keep a bounded window on each read and finish accepted jobs after the caller stops.
 
     The source waits for the first command's marker before yielding the second job.
-    Each command writes a marker so accepted and unsubmitted jobs can be distinguished.
+    Each command writes a marker to a dedicated directory, since subprocess
+    coverage also writes files in the working directory.
     """
+    markers = tmp_path / 'markers'
+    markers.mkdir()
     executable = Path(sys.executable).as_posix()
     labels = [('first',), ('prepare', 'test'), ('third',), ('fourth',), ('fifth',), ('sixth',)]
     commands = [
-        shell_join([executable, '-c', f'from pathlib import Path; Path({label!r}).touch(); print({label!r})'])
+        shell_join([executable, '-c', f'from pathlib import Path; Path({markers.name!r}, {label!r}).touch(); print({label!r})'])
         for group in labels
         for label in group
     ]
@@ -587,7 +590,7 @@ def test_pool_run_many_submits_lazily_and_yields_in_order(tmp_path, close_early)
         for index, job in enumerate(series):
             if index == 1:
                 pool.queue.join()
-                assert (tmp_path / 'first').is_file()
+                assert (markers / 'first').is_file()
             consumed.append(job)
             yield job
 
@@ -606,7 +609,7 @@ def test_pool_run_many_submits_lazily_and_yields_in_order(tmp_path, close_early)
         pool.queue.join()
         accepted = read_count + size - 1
         assert consumed == series[:accepted]
-        assert {path.name for path in tmp_path.iterdir()} == {label for group in labels[:accepted] for label in group}
+        assert {path.name for path in markers.iterdir()} == {label for group in labels[:accepted] for label in group}
 
         again = shell_join([executable, '-c', 'print("again")'])
         assert [[result.stdout for result in group] for group in pool.run_many([again])] == [['again\n']]

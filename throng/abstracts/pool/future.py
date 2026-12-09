@@ -25,5 +25,4 @@ class Future:
         if isinstance(exception, BaseException):
             raise exception from error
 
-        message = f'An error occurred while executing the command series {self.series!r}.'
-        raise exception(message) from error
+        raise exception(f'An error occurred while executing the command series {self.series!r}.') from error

@@ -1,12 +1,13 @@
 import sys
 from queue import Empty, Queue
 from threading import Event, Lock, Thread
-from typing import List, Optional, Union
+from typing import Iterable, Iterator, List, Optional, Union
 
 from throng.abstracts.abstract_manager import AbstractManager
 from throng.abstracts.pool.future import Future
 from throng.abstracts.pool.lazy_runner_creator import LazyCommandRunnerCreator
 from throng.abstracts.pool.runner_protocol import CommandRunnerProtocol
+from throng.abstracts.results import RunResultProtocol
 from throng.errors import (
     CannotKillAgainError,
     InfrastructureError,
@@ -52,6 +53,9 @@ class IsolatePool:
             future = Future(list(series) if isinstance(series, list) else series, [])
             self.queue.put(future)
             return future
+
+    def run_many(self, jobs: Iterable[Union[str, List[str]]]) -> Iterator[List[RunResultProtocol]]:
+        ...
 
     def work(self, runner_creator: LazyCommandRunnerCreator, finished: Event, worker_index: int) -> None:
         try:

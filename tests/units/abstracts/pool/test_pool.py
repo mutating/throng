@@ -7,7 +7,7 @@ from pathlib import Path
 from queue import Empty, Queue
 from shlex import join as shell_join
 from sqlite3 import connect
-from threading import Barrier, Event, current_thread
+from threading import Barrier, Event, current_thread, get_ident
 
 import pytest
 from cantok import DefaultToken
@@ -77,8 +77,9 @@ def test_pool_validates_before_starting_workers(monkeypatch, tmp_path, reuse, op
 
 @pytest.mark.parametrize('series', ['', []])
 @pytest.mark.parametrize('reuse', [False, True])
-def test_pool_rejects_empty_series(monkeypatch, tmp_path, series, reuse):
-    """Reject empty inputs and close the unused pool without creating an isolate."""
+@pytest.mark.parametrize('closed', [False, True], ids=['open', 'closed'])
+def test_pool_rejects_empty_series(monkeypatch, tmp_path, series, reuse, closed):
+    """Reject empty input before acquiring the admission lock in open and closed pools."""
     manager = DirectoriesManager(tmp_path)
     original_get = manager._get
     created = []
@@ -89,12 +90,21 @@ def test_pool_rejects_empty_series(monkeypatch, tmp_path, series, reuse):
         return isolate
 
     monkeypatch.setattr(manager, '_get', create_isolate)
+    trace = LockTraceWrapper(pool_module.Lock())
+    monkeypatch.setattr(pool_module, 'Lock', lambda: trace)
     pool = manager.get_pool(size=1, reuse=reuse)
+    if closed:
+        pool.kill()
+
+    caller = get_ident()
+    offset = len(trace.trace)
     try:
         with pytest.raises(ValueError, match=match('Expected a non-empty command string or a non-empty list of commands.')):
             pool.run(series)
+        assert all(event.thread_id != caller for event in trace.trace[offset:])
     finally:
-        pool.kill()
+        if not closed:
+            pool.kill()
     assert created == []
     assert not pool.threads[0].is_alive()
 
@@ -1352,9 +1362,12 @@ def test_pool_publishes_task_outcome(monkeypatch, tmp_path, reuse, error_type): 
         assert closed.count(isolate) == 1
 
 
-@pytest.mark.parametrize('operation', ['read-flag', 'validate-series', 'classify-series', 'copy-series', 'construct-future'])
-def test_pool_run_performs_submission_operation_under_lock(monkeypatch, tmp_path, operation):
-    """Read state, inspect and copy the commands, and build the future under the admission lock."""
+@pytest.mark.parametrize(
+    ('operation', 'under_lock'),
+    [('read-flag', True), ('validate-series', False), ('classify-series', True), ('copy-series', True), ('construct-future', True)],
+)
+def test_pool_run_locks_admission_operations(monkeypatch, tmp_path, operation, under_lock):
+    """Validate the input before locking and hold the admission lock through submission."""
     trace = LockTraceWrapper(pool_module.Lock())
     monkeypatch.setattr(pool_module, 'Lock', lambda: trace)
     pool = LocalManager(tmp_path, None).get_pool(size=1, reuse=True)
@@ -1396,7 +1409,7 @@ def test_pool_run_performs_submission_operation_under_lock(monkeypatch, tmp_path
     finally:
         pool.kill()
 
-    assert trace.was_event_locked(operation)
+    assert trace.was_event_locked(operation) is under_lock
     assert future.series == [command]
     assert future.series is not series
     assert future.done.is_set()
@@ -1410,7 +1423,6 @@ def test_pool_run_performs_submission_operation_under_lock(monkeypatch, tmp_path
     'rejection',
     [
         pytest.param(('run-closed', IsolatePoolKilledError, 'Cannot submit commands after isolate pool shutdown has started.'), id='run-closed'),
-        pytest.param(('run-empty', ValueError, 'Expected a non-empty command string or a non-empty list of commands.'), id='run-empty'),
         pytest.param(('kill-again', CannotKillAgainError, 'Shutdown has already been requested for this isolate pool.'), id='kill-again'),
     ],
 )
@@ -1427,22 +1439,17 @@ def test_pool_rejects_operation_under_lock(monkeypatch, tmp_path, rejection, ope
     trace = RejectionTrace(pool_module.Lock())
     monkeypatch.setattr(pool_module, 'Lock', lambda: trace)
     pool = LocalManager(tmp_path, None).get_pool(size=1, reuse=True)
-    if case != 'run-empty':
-        pool.kill()
-    reject = pool.kill if case == 'kill-again' else partial(pool.run, [])
+    pool.kill()
+    reject = pool.kill if case == 'kill-again' else partial(pool.run, 'command')
 
     def create_error(*args):
         trace.notify('construct-rejection')
         return error_type(*args)
 
-    try:
-        with monkeypatch.context() as observe:
-            observe.setattr(pool_module, error_type.__name__, create_error, raising=False)
-            with pytest.raises(error_type, match=match(message)):
-                reject()
-    finally:
-        if case == 'run-empty':
-            pool.kill()
+    with monkeypatch.context() as observe:
+        observe.setattr(pool_module, error_type.__name__, create_error, raising=False)
+        with pytest.raises(error_type, match=match(message)):
+            reject()
 
     assert trace.was_event_locked(operation)
 

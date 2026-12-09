@@ -34,6 +34,7 @@ This library provides:
 - [**Key concepts**](#key-concepts)
 - [**Isolates and command execution**](#isolates-and-command-execution)
 - [**Managers**](#managers)
+- [**Isolate pools**](#isolate-pools)
 - [**Plugins**](#plugins)
 - [**Error handling**](#error-handling)
 - [**Metadata**](#metadata)
@@ -325,6 +326,71 @@ manager.chain(
 As you can see, the open and closed approaches aren’t all that different. So which one should you choose? For simple scenarios, the closed approach is almost always preferable: it allows you to focus on your logic without having to worry about isolate management. The open approach is intended for exceptional situations, such as when, for some reason, the lifecycle of an isolate becomes long and the logic for working with it becomes complex and nonlinear. For example, if your code frequently reloads a saved state instead of reading the current state each time.
 
 
+## Isolate pools
+
+A pool executes tasks in parallel on a fixed number of workers. It is useful for limiting concurrency and, when creating an isolate is expensive—for example, when it involves copying a large state or starting a remote machine—for reusing isolates instead of creating them for every task. A pool is created from a manager:
+
+```python
+from throng import throng
+
+manager = throng('.')['directories']
+
+with manager.pool(size=4, reuse=True) as pool:
+    ...
+```
+
+`size` sets the number of workers and the maximum number of concurrently executed tasks. `reuse=True` keeps one isolate per worker for subsequent tasks; `reuse=False` creates a new isolate for every task. The pool reads the source state once at creation, so all its isolates start from that snapshot; pass `state=...` to provide a snapshot explicitly. The recommended form is the context manager: on exit it stops accepting tasks, waits for already accepted tasks, and destroys the isolates. Each task has its own `infrastructure_retries` budget (see [Error handling](#error-handling)).
+
+`pool.run()` executes one task and returns a `Future`. A task is either one command or a list of commands; a list is a series that is guaranteed to run on a single isolate:
+
+```python
+with manager.pool(size=4, reuse=True) as pool:
+    future = pool.run([
+        'make build',
+        'make test',
+    ])
+    results = future.wait()
+```
+
+`future.wait()` blocks until the task finishes and returns a list of results, one per command (a single command produces a one-element list). By default, it raises the task's exception; use `future.done.wait()` if you only need to wait for completion. Even with `reuse=False`, a series receives one isolate for the whole task; if that isolate is lost, the series is replayed on a replacement as a whole.
+
+`pool.run_many()` handles a batch. It accepts any iterable of tasks—a list or a generator—and returns a generator of result lists in input order:
+
+```python
+with manager.pool(size=4, reuse=True) as pool:
+    # A list of tasks is accepted.
+    for results in pool.run_many(['make lib', 'make app']):
+        print([result.stdout for result in results])
+
+    # A generator is accepted too; the result is also a generator.
+    modules = ('api', 'web')
+    tasks = (f'make {module}' for module in modules)
+    outputs = (
+        [result.stdout for result in results]
+        for results in pool.run_many(tasks)
+    )
+    for output in outputs:
+        print(output)
+```
+
+Jobs are submitted lazily, keeping at most `size` of them in flight, so the pool does not consume the whole input at once. Results are yielded in input order; each task may be a string or a list of commands, with the same single-isolate guarantee for a series.
+
+The `reuse` flag controls the isolate lifecycle:
+
+| `reuse` | Behavior |
+| --- | --- |
+| `True` | Each worker keeps its isolate and uses it for subsequent tasks. Setup is paid once per worker, and later tasks on that worker run in the same isolate. |
+| `False` | Each task gets a new isolate created from the pool's snapshot; a series still runs on one isolate. Setup runs for every task, and tasks do not share an isolate. |
+
+```python
+with manager.pool(size=4, reuse=True) as pool:   # long-lived isolates
+    ...
+
+with manager.pool(size=4, reuse=False) as pool:  # a fresh isolate per task
+    ...
+```
+
+
 ## Plugins
 
 The main feature of `throng` is that it doesn’t force you to use any specific method for executing commands, with all its advantages and limitations. You have the freedom to choose. This is made possible by the powerful `pristan` plugin system.
@@ -404,7 +470,7 @@ In closed mode, `manager.run()` and `manager.chain()` catch `InfrastructureError
 result = manager.run('make build', infrastructure_retries=5)
 ```
 
-Each task in an isolate pool has its own `infrastructure_retries` budget (at least one retry, three by default). A failed isolate is discarded and the task is retried on a fresh one; if the budget is exhausted, only that task fails with the last `InfrastructureError`, and subsequent tasks continue. Data written inside a lost isolate is not recovered: its replacement is created from the state available to the pool.
+Each task in an [isolate pool](#isolate-pools) has its own `infrastructure_retries` budget (at least one retry, three by default). A failed isolate is discarded and the task is retried on a fresh one; if the budget is exhausted, only that task fails with the last `InfrastructureError`, and subsequent tasks continue. Data written inside a lost isolate is not recovered: its replacement is created from the state available to the pool.
 
 ```python
 # Four workers, each reusing its isolate.

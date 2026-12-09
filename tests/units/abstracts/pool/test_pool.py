@@ -257,13 +257,13 @@ def test_pooled_run_preserves_result_when_cleanup_fails(monkeypatch, tmp_path, r
             assert caught.value is error
 
 
-@pytest.mark.parametrize('body_fails', [False, True], ids=['normal-exit', 'exceptional-exit'])
-def test_pool_context_manager_shuts_down_workers(tmp_path, body_fails):
-    """Return the pool on entry, then drain jobs and clean up on either exit path."""
+@pytest.mark.parametrize('error_type', [None, RuntimeError, KeyboardInterrupt], ids=['normal-exit', 'exceptional-exit', 'keyboard-interrupt'])
+def test_pool_context_manager_shuts_down_workers(tmp_path, error_type):
+    """Drain jobs and clean up on exit, preserving any exception raised in the body."""
     pool = DirectoriesManager(tmp_path).pool(size=1, reuse=True)
     command = shell_join([Path(sys.executable).as_posix(), '-c', 'from pathlib import Path; print(Path.cwd())'])
-    failure = RuntimeError('pool context body failed') if body_fails else None
-    expectation = pytest.raises(RuntimeError, match=match('pool context body failed')) if body_fails else nullcontext()
+    failure = error_type('pool context body failed') if error_type is not None else None
+    expectation = pytest.raises(error_type, match=match('pool context body failed')) if error_type is not None else nullcontext()
 
     try:
         with expectation as caught, pool as entered:
@@ -286,8 +286,17 @@ def test_pool_context_manager_shuts_down_workers(tmp_path, body_fails):
             pool.kill()
 
 
-def test_pool_kill_attempts_all_cleanup_and_reports_errors(monkeypatch, tmp_path):
-    """Attempt every cleanup and report failures according to the Python version."""
+@pytest.mark.parametrize(
+    ('use_context', 'body_fails'),
+    [(False, False), (True, False), (True, True)],
+    ids=['direct-kill', 'context-exit', 'context-body-error'],
+)
+def test_pool_kill_attempts_all_cleanup_and_reports_errors(monkeypatch, tmp_path, use_context, body_fails):
+    """Report cleanup failures according to the Python version and preserve any body error.
+
+    The barrier ensures that all three workers have created an isolate before
+    shutdown begins. Two isolates raise after removing their directories.
+    """
     gate = Barrier(4, timeout=10)
     original_run = DirectoriesIsolate._run
 
@@ -299,6 +308,7 @@ def test_pool_kill_attempts_all_cleanup_and_reports_errors(monkeypatch, tmp_path
     pool = DirectoriesManager(tmp_path).pool(size=3, reuse=True)
     first_error = InfrastructureError('first cleanup failed')
     second_error = OSError('second cleanup failed')
+    body_error = RuntimeError('pool context body failed') if body_fails else None
     command = shell_join([Path(sys.executable).as_posix(), '-c', "print('finished')"])
     closed = []
     try:
@@ -316,8 +326,12 @@ def test_pool_kill_attempts_all_cleanup_and_reports_errors(monkeypatch, tmp_path
 
             monkeypatch.setattr(isolate, 'kill', close_isolate)
 
-        with pytest.raises(ExceptionGroup if sys.version_info >= (3, 11) else InfrastructureError) as caught:
-            pool.kill()
+        expectation = pytest.raises(ExceptionGroup if sys.version_info >= (3, 11) else InfrastructureError)
+        with expectation as caught, pool if use_context else nullcontext():
+            if body_error is not None:
+                raise body_error
+            if not use_context:
+                pool.kill()
     finally:
         if not pool.killed:
             gate.abort()
@@ -328,6 +342,7 @@ def test_pool_kill_attempts_all_cleanup_and_reports_errors(monkeypatch, tmp_path
         assert re.fullmatch(match('Failed to clean up pool isolates.'), caught.value.message) is not None
     else:
         assert caught.value is first_error
+    assert caught.value.__context__ is body_error
 
     for isolate in isolates:
         assert closed.count(isolate) == 1
@@ -597,6 +612,43 @@ def test_pool_run_many_submits_lazily_and_yields_in_order(tmp_path, close_early)
         assert [[result.stdout for result in group] for group in pool.run_many([again])] == [['again\n']]
     finally:
         pool.kill()
+
+
+def test_pool_context_manager_finishes_admitted_jobs_after_batch_break(tmp_path):
+    """Finish admitted jobs on context exit after a break and leave later jobs unread.
+
+    Each command records its isolate directory outside the isolate so the test
+    can check both which jobs ran and whether their isolates were cleaned up.
+    """
+    executable = Path(sys.executable).as_posix()
+    markers = [tmp_path / label for label in ('first', 'second', 'third')]
+    commands = [
+        shell_join([
+            executable, '-c',
+            f'from pathlib import Path; Path({marker.as_posix()!r}).write_text(str(Path.cwd()), encoding="utf-8"); print({marker.name!r})',
+        ])
+        for marker in markers
+    ]
+    jobs = iter(commands)
+    pool = DirectoriesManager(tmp_path).pool(size=2, reuse=True)
+
+    try:
+        with pool as entered:
+            for results in entered.run_many(jobs):
+                assert [result.stdout for result in results] == ['first\n']
+                break
+            else:
+                pytest.fail('The batch did not yield its first result.')
+
+        assert pool.killed
+        assert all(not thread.is_alive() for thread in pool.threads)
+        assert list(jobs) == commands[2:]
+        assert {path.name for path in tmp_path.iterdir()} == {'first', 'second'}
+        for marker in markers[:2]:
+            assert not Path(marker.read_text(encoding='utf-8')).exists()
+    finally:
+        if not pool.killed:
+            pool.kill()
 
 
 @pytest.mark.parametrize('count', [0, 1, 2], ids=['empty', 'short', 'exact-window'])

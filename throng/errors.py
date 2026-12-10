@@ -64,3 +64,7 @@ class NotSuccessfulRunError(ThrongError, RuntimeError):
 
 class IsolatePoolKilledError(ThrongError):
     ...  # pragma: no cover
+
+
+class FastExitError(ThrongError):
+    ...  # pragma: no cover

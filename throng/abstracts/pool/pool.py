@@ -1,5 +1,6 @@
 import sys
 from collections import deque
+from inspect import isclass
 from queue import Empty, Queue
 from threading import Event, Lock, Thread
 from types import TracebackType
@@ -12,13 +13,14 @@ from throng.abstracts.pool.runner_protocol import CommandRunnerProtocol
 from throng.abstracts.results import RunResultProtocol
 from throng.errors import (
     CannotKillAgainError,
+    FastExitError,
     InfrastructureError,
     IsolatePoolKilledError,
 )
 
 
 class IsolatePool:
-    def __init__(self, manager: 'AbstractManager', size: int, reuse: bool, state: Optional[bytes], infrastructure_retries: int) -> None:
+    def __init__(self, manager: 'AbstractManager', size: int, reuse: bool, state: Optional[bytes], infrastructure_retries: int, exit_fast_if_exception: Union[bool, Type[BaseException]], indicate_fast_exit: Union[bool, Type[BaseException]]) -> None:  # noqa: PLR0913
         if size <= 0:
             raise ValueError(f'Isolate pool size must be at least 1, got {size!r}.')
         if infrastructure_retries <= 0:
@@ -28,6 +30,8 @@ class IsolatePool:
         self.queue: Queue[Future] = Queue()
         self.killed = False
         self.infrastructure_retries = infrastructure_retries
+        self.exit_fast_if_exception = exit_fast_if_exception
+        self.indicate_fast_exit = indicate_fast_exit
         self.lock = Lock()
 
         self.threads = []
@@ -49,7 +53,14 @@ class IsolatePool:
         return self
 
     def __exit__(self, exc_type: Optional[Type[BaseException]], exc_value: Optional[BaseException], traceback: Optional[TracebackType]) -> None:
-        self.kill()
+        if exc_type is not None and (self.exit_fast_if_exception is True or (isclass(self.exit_fast_if_exception) and issubclass(exc_type, self.exit_fast_if_exception))):
+            if self.kill(fast=True):
+                if self.indicate_fast_exit is True:
+                    raise FastExitError('The isolate pool exited quickly because an exception was raised inside its context; queued tasks were cancelled.') from exc_value
+                if isclass(self.indicate_fast_exit):
+                    raise self.indicate_fast_exit from exc_value
+        else:
+            self.kill()
 
     def run(self, series: Union[str, List[str]]) -> Future:
         if not series:
@@ -122,16 +133,31 @@ class IsolatePool:
         finally:
             finished.set()
 
-    def kill(self) -> None:
-        interrupted: Optional[KeyboardInterrupt] = None
+    def kill(self, *, fast: bool = False) -> bool:
         with self.lock:
             if self.killed:
                 raise CannotKillAgainError('Shutdown has already been requested for this isolate pool.')
             self.killed = True
 
+        interrupted: Optional[KeyboardInterrupt] = None
+        fast_passed: bool = False
+
         while True:
             try:
-                self.queue.join()
+                if not fast:
+                    self.queue.join()
+                else:
+                    while True:
+                        try:
+                            future = self.queue.get_nowait()
+                            future.exception = FastExitError(
+                                f'The command series {future.series!r} was cancelled because the isolate pool was shut down with fast=True.',
+                            )
+                            future.done.set()
+                            fast_passed = True
+                        except Empty:
+                            break
+                        self.queue.task_done()
 
                 # An interrupted join can mark a running thread as stopped on CPython 3.11.
                 for finished in self.worker_finished:
@@ -161,3 +187,5 @@ class IsolatePool:
             raise interrupted
         if cleanup_error is not None:
             raise cleanup_error
+
+        return fast_passed

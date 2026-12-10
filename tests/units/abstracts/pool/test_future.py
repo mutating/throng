@@ -5,6 +5,7 @@ from full_match import match
 
 from throng.abstracts.pool.future import Future
 from throng.abstracts.results import SimpleRunResult
+from throng.errors import FastExitError
 
 
 @pytest.mark.parametrize('error', [None, RuntimeError('worker failed')], ids=['results', 'exception'])
@@ -102,3 +103,33 @@ def test_future_wait_wraps_exception(series, exception, message):
     assert caught.value.__cause__ is original
     if isinstance(exception, BaseException):
         assert caught.value is exception
+
+
+def test_future_wait_propagates_cancelled_task():
+    """Expose a cancelled task through every Future.wait policy.
+
+    A cancelled Future is completed with FastExitError, so the default policy
+    must raise that exact object, exception=False must suppress it, and a
+    caller-provided policy must wrap it without losing it as the cause.
+    """
+    error = FastExitError()
+    future = Future('pytest', [], exception=error)
+    future.done.set()
+
+    with pytest.raises(FastExitError) as caught:
+        future.wait()
+
+    assert caught.value is error
+    assert future.wait(exception=False) == []
+
+    replacement = RuntimeError('replacement')
+    with pytest.raises(RuntimeError, match=match('replacement')) as caught:
+        future.wait(exception=replacement)
+
+    assert caught.value is replacement
+    assert caught.value.__cause__ is error
+
+    with pytest.raises(RuntimeError, match=match("An error occurred while executing the command series 'pytest'.")) as caught:
+        future.wait(exception=RuntimeError)
+
+    assert caught.value.__cause__ is error

@@ -1,6 +1,5 @@
 import sys
 from collections import deque
-from inspect import isclass
 from queue import Empty, Queue
 from threading import Event, Lock, Thread
 from types import TracebackType
@@ -53,11 +52,11 @@ class IsolatePool:
         return self
 
     def __exit__(self, exc_type: Optional[Type[BaseException]], exc_value: Optional[BaseException], traceback: Optional[TracebackType]) -> None:
-        if exc_type is not None and (self.exit_fast_if_exception is True or (isclass(self.exit_fast_if_exception) and issubclass(exc_type, self.exit_fast_if_exception))):
+        if exc_type is not None and (self.exit_fast_if_exception is True or (not isinstance(self.exit_fast_if_exception, bool) and issubclass(exc_type, self.exit_fast_if_exception))):
             if self.kill(fast=True):
                 if self.indicate_fast_exit is True:
                     raise FastExitError('The isolate pool exited quickly because an exception was raised inside its context; queued tasks were cancelled.') from exc_value
-                if isclass(self.indicate_fast_exit):
+                if not isinstance(self.indicate_fast_exit, bool):
                     raise self.indicate_fast_exit from exc_value
         else:
             self.kill()

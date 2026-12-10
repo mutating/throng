@@ -132,7 +132,7 @@ class AbstractManager(ABC):
 
         return isolate
 
-    def pool(self, *, size: int, reuse: bool, state: Optional[bytes] = None, infrastructure_retries: int = 3) -> 'IsolatePool':
+    def pool(self, *, size: int, reuse: bool, state: Optional[bytes] = None, infrastructure_retries: int = 3, exit_fast_if_exception: Union[bool, Type[BaseException]] = True, indicate_fast_exit: Union[bool, Type[BaseException]] = True) -> 'IsolatePool':  # noqa: PLR0913
         from throng.abstracts.pool.pool import IsolatePool  # noqa: PLC0415
 
         return IsolatePool(
@@ -141,6 +141,8 @@ class AbstractManager(ABC):
             reuse=reuse,
             state=state,
             infrastructure_retries=infrastructure_retries,
+            exit_fast_if_exception=exit_fast_if_exception,
+            indicate_fast_exit=indicate_fast_exit,
         )
 
     @abstractmethod

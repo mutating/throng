@@ -339,7 +339,7 @@ with manager.pool(size=4, reuse=True) as pool:
     ...
 ```
 
-`size` sets the number of workers and the maximum number of concurrently executed tasks. `reuse=True` keeps one isolate per worker for subsequent tasks; `reuse=False` creates a new isolate for every task. The pool reads the source state once at creation, so all its isolates start from that snapshot; pass `state=...` to provide a snapshot explicitly. The recommended form is the context manager: on exit it stops accepting tasks, waits for already accepted tasks, and destroys the isolates. Each task has its own `infrastructure_retries` budget (see [Error handling](#error-handling)).
+`size` sets the number of workers and the maximum number of concurrently executed tasks. `reuse=True` keeps one isolate per worker for subsequent tasks; `reuse=False` creates a new isolate for every task. The pool reads the source state once at creation, so all its isolates start from that snapshot; pass `state=...` to provide a snapshot explicitly. The recommended form is the context manager: on a normal exit it stops accepting tasks, waits for already accepted tasks, and destroys the isolates. If an exception escapes the context body, the pool uses fast shutdown by default: tasks that have not started yet are cancelled instead of being awaited. Each task has its own `infrastructure_retries` budget (see [Error handling](#error-handling)).
 
 `pool.run()` executes one task and returns a `Future`. A task is either one command or a list of commands; a list is a series that is guaranteed to run on a single isolate:
 
@@ -373,7 +373,7 @@ with manager.pool(size=4, reuse=True) as pool:
         print(output)
 ```
 
-Jobs are submitted lazily, keeping at most `size` of them in flight, so the pool does not consume the whole input at once. Results are yielded in input order; each task may be a string or a list of commands, with the same single-isolate guarantee for a series.
+Jobs are submitted lazily, keeping at most `size` of them in flight, so the pool does not consume the whole input at once. Results are yielded in input order; each task may be a string or a list of commands, with the same single-isolate guarantee for a series. If a task is cancelled by fast shutdown, `run_many()` applies the same exception policy: by default it raises `FastExitError`, while with `exception=False` it yields an empty list for that task.
 
 The `reuse` flag controls the isolate lifecycle:
 
@@ -389,6 +389,28 @@ with manager.pool(size=4, reuse=True) as pool:   # long-lived isolates
 with manager.pool(size=4, reuse=False) as pool:  # a fresh isolate per task
     ...
 ```
+
+`kill(fast=True)` stops the pool without waiting for queued tasks. Tasks that have not started yet are discarded, their futures are completed with `FastExitError`, and the method returns `True` if at least one task was skipped. Tasks that are already running are allowed to finish. A normal `kill()` still waits for every accepted task and returns `False`.
+
+The context manager exposes the same behavior through two options:
+
+- `exit_fast_if_exception` — `True` (default), `False`, or an exception class. A class enables fast shutdown only for that exception and its subclasses.
+- `indicate_fast_exit` — controls what is raised when tasks were skipped:
+  - `True` (default) — raise `FastExitError` from the original exception;
+  - `False` — re-raise the original exception unchanged;
+  - an exception class — raise that class from the original exception.
+
+```python
+with manager.pool(
+    size=4,
+    reuse=True,
+    exit_fast_if_exception=TimeoutError,
+    indicate_fast_exit=RuntimeError,
+) as pool:
+    ...
+```
+
+If no task was actually skipped, the original exception is propagated regardless of `indicate_fast_exit`.
 
 
 ## Plugins
@@ -480,6 +502,8 @@ with manager.pool(size=4, reuse=True, infrastructure_retries=2) as pool:
 ```
 
 In open mode, retries are your responsibility: `manager.get()` and `isolate.run()` do not retry automatically, so discard the failed isolate and create a new one. Because a retry starts over, a chain is replayed from its first command, and commands should tolerate repeated execution since their side effects may already have occurred.
+
+When fast shutdown discards queued tasks, their futures are completed with `FastExitError` from `throng.errors`. `future.wait()` raises this error by default; `wait(exception=False)` returns the accumulated results instead, which is an empty list for a task that never started. `run_many()` applies the same exception policy. Cancelled tasks are not retried.
 
 
 ## Metadata

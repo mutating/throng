@@ -18,6 +18,7 @@ from throng.abstracts.pool import pool as pool_module
 from throng.abstracts.pool.future import Future
 from throng.errors import (
     CannotKillAgainError,
+    FastExitError,
     InfrastructureError,
     InterruptedInstallationError,
     IsolatePoolKilledError,
@@ -259,8 +260,8 @@ def test_pooled_run_preserves_result_when_cleanup_fails(monkeypatch, tmp_path, r
 
 @pytest.mark.parametrize('error_type', [None, RuntimeError, KeyboardInterrupt], ids=['normal-exit', 'exceptional-exit', 'keyboard-interrupt'])
 def test_pool_context_manager_shuts_down_workers(tmp_path, error_type):
-    """Drain jobs and clean up on exit, preserving any exception raised in the body."""
-    pool = DirectoriesManager(tmp_path).pool(size=1, reuse=True)
+    """Drain jobs and preserve body exceptions when fast exit is disabled."""
+    pool = DirectoriesManager(tmp_path).pool(size=1, reuse=True, exit_fast_if_exception=False)
     command = shell_join([Path(sys.executable).as_posix(), '-c', 'from pathlib import Path; print(Path.cwd())'])
     failure = error_type('pool context body failed') if error_type is not None else None
     expectation = pytest.raises(error_type, match=match('pool context body failed')) if error_type is not None else nullcontext()
@@ -282,6 +283,60 @@ def test_pool_context_manager_shuts_down_workers(tmp_path, error_type):
         assert result.success
         assert not Path(result.stdout.strip()).exists()
     finally:
+        if not pool.killed:
+            pool.kill()
+
+
+@pytest.mark.parametrize('error_type', [RuntimeError, KeyboardInterrupt, SystemExit])
+def test_pool_context_manager_exits_fast_on_exception(monkeypatch, tmp_path, error_type):
+    """Cancel queued work and replace the body exception with FastExitError by default.
+
+    The worker is blocked in the first command, so the second command is still
+    queued when the context exits. Releasing it while the queue is drained keeps
+    shutdown deterministic without racing the worker.
+    """
+    started, release = Event(), Event()
+    python = Path(sys.executable).as_posix()
+    blocking = shell_join([python, '-c', "print('blocking')"])
+    queued = shell_join([python, '-c', "print('queued')"])
+    original_run = DirectoriesIsolate._run
+
+    def execute(isolate, command, **options):
+        if command == blocking:
+            started.set()
+            assert release.wait(10)
+        return original_run(isolate, command, **options)
+
+    monkeypatch.setattr(DirectoriesIsolate, '_run', execute)
+    pool = DirectoriesManager(tmp_path).pool(size=1, reuse=True)
+    failure = error_type('pool context body failed')
+    original_get_nowait = pool.queue.get_nowait
+
+    def take_and_release():
+        future = original_get_nowait()
+        release.set()
+        return future
+
+    monkeypatch.setattr(pool.queue, 'get_nowait', take_and_release)
+    expectation = pytest.raises(FastExitError)
+    try:
+        with expectation as caught, pool:
+            blocking_future = pool.run(blocking)
+            assert started.wait(10)
+            queued_future = pool.run(queued)
+            raise failure
+
+        assert caught.value.__cause__ is failure
+        assert str(caught.value) == 'The isolate pool exited quickly because an exception was raised inside its context; queued tasks were cancelled.'
+        assert blocking_future.done.is_set()
+        assert blocking_future.exception is None
+        assert queued_future.done.is_set()
+        assert isinstance(queued_future.exception, FastExitError)
+        assert str(queued_future.exception) == f'The command series {queued!r} was cancelled because the isolate pool was shut down with fast=True.'
+        assert pool.killed
+        assert all(not thread.is_alive() for thread in pool.threads)
+    finally:
+        release.set()
         if not pool.killed:
             pool.kill()
 
@@ -1600,3 +1655,528 @@ def test_pool_kill_updates_shutdown_state_under_lock(monkeypatch, tmp_path, oper
 
     assert vars(pool)['killed'] is True
     assert trace.was_event_locked(operation)
+
+
+@pytest.mark.parametrize(
+    ('setting', 'exc_type', 'fast'),
+    [
+        pytest.param(True, RuntimeError, True, id='true-runtime-error'),
+        pytest.param(True, KeyboardInterrupt, True, id='true-keyboard-interrupt'),
+        pytest.param(True, SystemExit, True, id='true-system-exit'),
+        pytest.param(False, RuntimeError, False, id='false-runtime-error'),
+        pytest.param(ValueError, ValueError, True, id='class-matches'),
+        pytest.param(ValueError, UnicodeError, True, id='subclass-matches'),
+        pytest.param(ValueError, RuntimeError, False, id='class-does-not-match'),
+        pytest.param(BaseException, SystemExit, True, id='base-exception-matches'),
+        pytest.param(Exception, KeyboardInterrupt, False, id='exception-does-not-match-control'),
+    ],
+)
+def test_pool_context_selects_fast_shutdown(monkeypatch, tmp_path, setting, exc_type, fast):
+    """Use fast shutdown only when the body exception matches the configured policy.
+
+    The first command blocks a worker, so the second command is still queued
+    when the context exits. For a fast exit the queue is drained before the
+    worker is released; for a slow exit the worker is released first and must
+    process the queued command. This checks the real kill behavior rather than
+    substituting kill.
+    """
+    started, release = Event(), Event()
+    python = Path(sys.executable).as_posix()
+    first = shell_join([python, '-c', "print('first')"])
+    second = shell_join([python, '-c', "print('second')"])
+    original_run = LocalIsolate._run
+
+    def execute(isolate, command, **options):
+        if command == first:
+            started.set()
+            assert release.wait(10)
+        return original_run(isolate, command, **options)
+
+    monkeypatch.setattr(LocalIsolate, '_run', execute)
+    pool = LocalManager(tmp_path, None).pool(
+        size=1,
+        reuse=True,
+        exit_fast_if_exception=setting,
+        indicate_fast_exit=False,
+    )
+    original_get_nowait = pool.queue.get_nowait
+    if fast:
+        def drain_then_release():
+            try:
+                return original_get_nowait()
+            except Empty:
+                release.set()
+                raise
+
+        monkeypatch.setattr(pool.queue, 'get_nowait', drain_then_release)
+
+    failure = exc_type('body failed')
+    expectation = pytest.raises(exc_type)
+    try:
+        with expectation as caught, pool:
+            first_future = pool.run(first)
+            assert started.wait(10)
+            second_future = pool.run(second)
+            if not fast:
+                release.set()
+            raise failure
+
+        assert caught.value is failure
+        assert first_future.done.is_set()
+        assert first_future.exception is None
+        assert second_future.done.is_set()
+        if fast:
+            assert isinstance(second_future.exception, FastExitError)
+        else:
+            assert second_future.exception is None
+            assert [result.stdout for result in second_future.results] == ['second\n']
+    finally:
+        release.set()
+        if not pool.killed:
+            pool.kill()
+
+
+def test_pool_context_normal_exit_uses_slow_shutdown(monkeypatch, tmp_path):
+    """Drain queued work on a normal context exit instead of cancelling it."""
+    started, release = Event(), Event()
+    python = Path(sys.executable).as_posix()
+    first = shell_join([python, '-c', "print('first')"])
+    second = shell_join([python, '-c', "print('second')"])
+    original_run = LocalIsolate._run
+
+    def execute(isolate, command, **options):
+        if command == first:
+            started.set()
+            assert release.wait(10)
+        return original_run(isolate, command, **options)
+
+    monkeypatch.setattr(LocalIsolate, '_run', execute)
+    pool = LocalManager(tmp_path, None).pool(size=1, reuse=True)
+    try:
+        with pool:
+            first_future = pool.run(first)
+            assert started.wait(10)
+            second_future = pool.run(second)
+            release.set()
+
+        assert first_future.done.is_set()
+        assert first_future.exception is None
+        assert second_future.done.is_set()
+        assert second_future.exception is None
+        assert [result.stdout for result in second_future.results] == ['second\n']
+        assert all(not thread.is_alive() for thread in pool.threads)
+    finally:
+        release.set()
+        if not pool.killed:
+            pool.kill()
+
+
+@pytest.mark.parametrize('indicate', [True, False, RuntimeError, FastExitError])
+@pytest.mark.parametrize('exc_type', [RuntimeError, KeyboardInterrupt, SystemExit])
+def test_pool_context_indicates_fast_exit(monkeypatch, tmp_path, indicate, exc_type):
+    """Replace the body exception according to indicate_fast_exit.
+
+    The original exception must remain the cause of a replacement, while
+    indicate_fast_exit=False must re-raise the original object unchanged. A
+    blocked first command keeps the second command queued so the fast exit has
+    something to cancel.
+    """
+    started, release = Event(), Event()
+    python = Path(sys.executable).as_posix()
+    first = shell_join([python, '-c', "print('first')"])
+    second = shell_join([python, '-c', "print('second')"])
+    original_run = LocalIsolate._run
+
+    def execute(isolate, command, **options):
+        if command == first:
+            started.set()
+            assert release.wait(10)
+        return original_run(isolate, command, **options)
+
+    monkeypatch.setattr(LocalIsolate, '_run', execute)
+    pool = LocalManager(tmp_path, None).pool(
+        size=1,
+        reuse=True,
+        exit_fast_if_exception=True,
+        indicate_fast_exit=indicate,
+    )
+    original_get_nowait = pool.queue.get_nowait
+
+    def drain_then_release():
+        try:
+            return original_get_nowait()
+        except Empty:
+            release.set()
+            raise
+
+    monkeypatch.setattr(pool.queue, 'get_nowait', drain_then_release)
+    failure = exc_type('body failed')
+    expected_type = exc_type if indicate is False else FastExitError if indicate is True else indicate
+    expectation = pytest.raises(expected_type)
+    try:
+        with expectation as caught, pool:
+            first_future = pool.run(first)
+            assert started.wait(10)
+            second_future = pool.run(second)
+            raise failure
+
+        assert first_future.done.is_set()
+        assert first_future.exception is None
+        assert second_future.done.is_set()
+        assert isinstance(second_future.exception, FastExitError)
+        if indicate is False:
+            assert caught.value is failure
+            assert caught.value.__cause__ is None
+        else:
+            assert caught.value.__cause__ is failure
+            if indicate is True:
+                assert str(caught.value) == 'The isolate pool exited quickly because an exception was raised inside its context; queued tasks were cancelled.'
+    finally:
+        release.set()
+        if not pool.killed:
+            pool.kill()
+
+
+@pytest.mark.parametrize('indicate', [True, False, RuntimeError])
+def test_pool_context_does_not_indicate_without_dropped_tasks(tmp_path, indicate):
+    """Keep the original exception when fast shutdown did not drop any task.
+
+    The command is completed before the body raises, so kill(fast=True) sees an
+    empty queue and has nothing to indicate. The original body exception must
+    be propagated unchanged, regardless of indicate_fast_exit.
+    """
+    pool = LocalManager(tmp_path, None).pool(
+        size=1,
+        reuse=True,
+        exit_fast_if_exception=True,
+        indicate_fast_exit=indicate,
+    )
+    command = shell_join([Path(sys.executable).as_posix(), '-c', 'pass'])
+    failure = RuntimeError('body failed')
+    expectation = pytest.raises(RuntimeError)
+    try:
+        with expectation as caught, pool:
+            pool.run(command).wait()
+            raise failure
+
+        assert caught.value is failure
+        assert caught.value.__cause__ is None
+        assert all(not thread.is_alive() for thread in pool.threads)
+    finally:
+        if not pool.killed:
+            pool.kill()
+
+
+@pytest.mark.parametrize('reuse', [True, False])
+def test_pool_kill_fast_returns_false_when_queue_is_empty(tmp_path, reuse):
+    """Report False when nothing was queued and clean up the reused isolate.
+
+    Both lifecycle modes are checked: reuse=True leaves a stable isolate that
+    must be destroyed, while reuse=False has no stable isolate to inspect.
+    """
+    pool = DirectoriesManager(tmp_path).pool(size=1, reuse=reuse)
+    command = shell_join([Path(sys.executable).as_posix(), '-c', 'pass'])
+    try:
+        future = pool.run(command)
+        future.wait()
+        path = pool.creators[0].isolate.path if reuse else None
+
+        assert pool.kill(fast=True) is False
+        assert future.done.is_set()
+        assert future.exception is None
+        if path is not None:
+            assert not path.exists()
+        assert all(not thread.is_alive() for thread in pool.threads)
+    finally:
+        if not pool.killed:
+            pool.kill()
+
+
+def test_pool_fast_kill_is_terminal(tmp_path):
+    """Reject new submissions and repeated shutdowns after a fast kill."""
+    pool = DirectoriesManager(tmp_path).pool(size=1, reuse=True)
+    command = shell_join([Path(sys.executable).as_posix(), '-c', 'pass'])
+    try:
+        pool.run(command).wait()
+        assert pool.kill(fast=True) is False
+
+        with pytest.raises(IsolatePoolKilledError):
+            pool.run(command)
+        with pytest.raises(CannotKillAgainError):
+            pool.kill()
+    finally:
+        if not pool.killed:
+            pool.kill()
+
+
+@pytest.mark.parametrize('reuse', [True, False])
+def test_pool_kill_fast_cancels_queued_jobs(monkeypatch, tmp_path, reuse):
+    """Cancel every queued job, mark its Future and avoid executing it.
+
+    The first worker is blocked in a command so all remaining jobs are
+    guaranteed to still be in the queue. The queue is released only after the
+    fast drain has reached Empty; otherwise the worker could race the killer
+    and start one of the jobs we are trying to cancel. Both isolate lifecycle
+    modes are checked; only reuse=True leaves a stable isolate to verify.
+    """
+    started, release = Event(), Event()
+    python = Path(sys.executable).as_posix()
+    blocking = shell_join([python, '-c', "print('blocking')"])
+    marker = tmp_path / 'queued-ran'
+    queued = shell_join([
+        python,
+        '-c',
+        f'from pathlib import Path; Path({marker.as_posix()!r}).touch()',
+    ])
+    original_run = DirectoriesIsolate._run
+
+    def execute(isolate, command, **options):
+        if command == blocking:
+            started.set()
+            assert release.wait(10)
+        return original_run(isolate, command, **options)
+
+    monkeypatch.setattr(DirectoriesIsolate, '_run', execute)
+    pool = DirectoriesManager(tmp_path).pool(size=1, reuse=reuse)
+    original_get_nowait = pool.queue.get_nowait
+
+    def drain_then_release():
+        try:
+            return original_get_nowait()
+        except Empty:
+            release.set()
+            raise
+
+    monkeypatch.setattr(pool.queue, 'get_nowait', drain_then_release)
+    try:
+        blocking_future = pool.run(blocking)
+        assert started.wait(10)
+        queued_futures = [pool.run(queued) for _ in range(2)]
+        path = pool.creators[0].isolate.path if reuse else None
+
+        assert pool.kill(fast=True) is True
+        assert blocking_future.done.is_set()
+        assert blocking_future.exception is None
+        assert all(future.done.is_set() for future in queued_futures)
+        assert all(isinstance(future.exception, FastExitError) for future in queued_futures)
+        assert all(
+            str(future.exception) == f'The command series {queued!r} was cancelled because the isolate pool was shut down with fast=True.'
+            for future in queued_futures
+        )
+        assert not marker.exists()
+        if path is not None:
+            assert not path.exists()
+        pool.queue.join()
+        assert all(not thread.is_alive() for thread in pool.threads)
+    finally:
+        release.set()
+        if not pool.killed:
+            pool.kill()
+
+
+def test_pool_kill_fast_waits_for_running_job(monkeypatch, tmp_path):
+    """Do not interrupt an already running command while shutting down fast.
+
+    The kill call is moved to another thread so the test can observe that it
+    remains blocked until the running command is released.
+    """
+    started, release = Event(), Event()
+    python = Path(sys.executable).as_posix()
+    blocking = shell_join([python, '-c', "print('blocking')"])
+    original_run = DirectoriesIsolate._run
+
+    def execute(isolate, command, **options):
+        if command == blocking:
+            started.set()
+            assert release.wait(10)
+        return original_run(isolate, command, **options)
+
+    monkeypatch.setattr(DirectoriesIsolate, '_run', execute)
+    pool = DirectoriesManager(tmp_path).pool(size=1, reuse=True)
+    try:
+        future = pool.run(blocking)
+        assert started.wait(10)
+        path = pool.creators[0].isolate.path
+
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            stopping = executor.submit(pool.kill, fast=True)
+            with pytest.raises(FutureTimeoutError):
+                stopping.result(timeout=0.1)
+            release.set()
+            assert stopping.result(timeout=10) is False
+
+        assert future.done.is_set()
+        assert future.exception is None
+        assert not path.exists()
+        assert all(not thread.is_alive() for thread in pool.threads)
+    finally:
+        release.set()
+        if not pool.killed:
+            pool.kill()
+
+
+def test_pool_kill_fast_cancels_jobs_on_multiple_workers(monkeypatch, tmp_path):
+    """Cancel queued jobs while both workers are occupied with running commands.
+
+    A barrier guarantees that both workers have entered their first commands
+    before the test queues more work. The queue drain releases the workers only
+    after all queued futures have been consumed by the killer.
+    """
+    started = Barrier(3, timeout=10)
+    release = Event()
+    python = Path(sys.executable).as_posix()
+    first = shell_join([python, '-c', "print('first')"])
+    second = shell_join([python, '-c', "print('second')"])
+    marker = tmp_path / 'queued-ran'
+    queued = shell_join([
+        python,
+        '-c',
+        f'from pathlib import Path; Path({marker.as_posix()!r}).touch()',
+    ])
+    original_run = DirectoriesIsolate._run
+
+    def execute(isolate, command, **options):
+        if command in (first, second):
+            started.wait()
+            assert release.wait(10)
+        return original_run(isolate, command, **options)
+
+    monkeypatch.setattr(DirectoriesIsolate, '_run', execute)
+    pool = DirectoriesManager(tmp_path).pool(size=2, reuse=True)
+    original_get_nowait = pool.queue.get_nowait
+
+    def drain_then_release():
+        try:
+            return original_get_nowait()
+        except Empty:
+            release.set()
+            raise
+
+    monkeypatch.setattr(pool.queue, 'get_nowait', drain_then_release)
+    try:
+        blocking_futures = [pool.run(first), pool.run(second)]
+        started.wait()
+        queued_futures = [pool.run(queued), pool.run(queued)]
+        paths = [creator.isolate.path for creator in pool.creators]
+
+        assert pool.kill(fast=True) is True
+        assert all(future.done.is_set() and future.exception is None for future in blocking_futures)
+        assert all(future.done.is_set() and isinstance(future.exception, FastExitError) for future in queued_futures)
+        assert all(
+            str(future.exception) == f'The command series {queued!r} was cancelled because the isolate pool was shut down with fast=True.'
+            for future in queued_futures
+        )
+        assert not marker.exists()
+        assert all(not path.exists() for path in paths)
+        assert all(not thread.is_alive() for thread in pool.threads)
+    finally:
+        release.set()
+        if not pool.killed:
+            pool.kill()
+
+
+def test_pool_kill_fast_propagates_cleanup_errors(monkeypatch, tmp_path):
+    """Report an isolate cleanup failure during fast shutdown like normal shutdown."""
+    pool = DirectoriesManager(tmp_path).pool(size=1, reuse=True)
+    command = shell_join([Path(sys.executable).as_posix(), '-c', 'pass'])
+    cleanup_error = OSError('cleanup failed')
+    try:
+        future = pool.run(command)
+        future.wait()
+        isolate = pool.creators[0].isolate
+        close = isolate.kill
+
+        def fail_close():
+            close()
+            raise cleanup_error
+
+        monkeypatch.setattr(isolate, 'kill', fail_close)
+        expected = ExceptionGroup if sys.version_info >= (3, 11) else OSError
+        with pytest.raises(expected) as caught:
+            pool.kill(fast=True)
+
+        if sys.version_info >= (3, 11):
+            assert caught.value.exceptions == (cleanup_error,)
+        else:
+            assert caught.value is cleanup_error
+    finally:
+        if not pool.killed:
+            pool.kill()
+
+
+@pytest.mark.parametrize('exception', [True, False])
+def test_run_many_propagates_cancelled_future(monkeypatch, tmp_path, exception):  # noqa: PLR0915
+    """Let run_many expose a cancelled pending Future through its exception policy.
+
+    One worker is kept blocked by a separate task so the run_many window has a
+    second worker for the first and second jobs. The second job then blocks that
+    worker, while the third job stays queued. Fast shutdown cancels the third
+    job; the test checks both the default propagation and exception=False.
+    """
+    blocker_started, blocker_release = Event(), Event()
+    second_started, second_release = Event(), Event()
+    third_queued = Event()
+    python = Path(sys.executable).as_posix()
+    blocker = shell_join([python, '-c', "print('blocker')"])
+    first = shell_join([python, '-c', "print('first')"])
+    second = shell_join([python, '-c', "print('second')"])
+    third = shell_join([python, '-c', "print('third')"])
+    original_run = LocalIsolate._run
+
+    def execute(isolate, command, **options):
+        if command == blocker:
+            blocker_started.set()
+            assert blocker_release.wait(10)
+        if command == second:
+            second_started.set()
+            assert second_release.wait(10)
+        return original_run(isolate, command, **options)
+
+    monkeypatch.setattr(LocalIsolate, '_run', execute)
+    pool = LocalManager(tmp_path, None).pool(size=2, reuse=True)
+    original_put = pool.queue.put
+
+    def put_with_signal(future):
+        original_put(future)
+        if future.series == third:
+            third_queued.set()
+
+    monkeypatch.setattr(pool.queue, 'put', put_with_signal)
+    original_get_nowait = pool.queue.get_nowait
+
+    def drain_then_release():
+        try:
+            return original_get_nowait()
+        except Empty:
+            second_release.set()
+            blocker_release.set()
+            raise
+
+    monkeypatch.setattr(pool.queue, 'get_nowait', drain_then_release)
+    try:
+        blocker_future = pool.run(blocker)
+        assert blocker_started.wait(10)
+        batches = pool.run_many([first, second, third], exception=exception)
+        assert [result.stdout for result in next(batches)] == ['first\n']
+        assert second_started.wait(10)
+
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            next_batch = executor.submit(next, batches)
+            assert third_queued.wait(10)
+            assert pool.kill(fast=True) is True
+            assert [result.stdout for result in next_batch.result(timeout=10)] == ['second\n']
+
+        if exception is True:
+            with pytest.raises(FastExitError):
+                next(batches)
+        else:
+            assert next(batches) == []
+
+        assert blocker_future.done.is_set()
+        assert blocker_future.exception is None
+        assert all(not thread.is_alive() for thread in pool.threads)
+    finally:
+        second_release.set()
+        blocker_release.set()
+        if not pool.killed:
+            pool.kill()

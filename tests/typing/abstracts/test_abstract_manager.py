@@ -2,9 +2,11 @@ import sys
 from contextlib import ExitStack
 from pathlib import Path
 from shlex import join as shell_join
+from typing import Type, Union
 
 import pytest
 from cantok import AbstractToken, DefaultToken, SimpleToken
+from typing_extensions import assert_type
 
 from throng import AbstractManager
 from throng.extensions.local.manager import LocalManager
@@ -119,3 +121,51 @@ def test_manager_pool_argument_types(tmp_path: Path) -> None:
     assert pool.killed
     assert pool_with_string_reuse.killed
     assert pool_with_string_state.killed
+
+
+@pytest.mark.mypy_testing
+def test_manager_pool_fast_exit_argument_types(tmp_path: Path) -> None:
+    """Type-check the fast-exit factory arguments and their runtime storage.
+
+    The invalid calls still construct a pool at runtime because the constructor
+    does not validate these settings. The test therefore closes every created
+    pool and relies on mypy only for the argument diagnostics.
+    """
+    manager: AbstractManager = LocalManager(tmp_path, None)
+
+    with ExitStack() as shutdown:
+        explicit = manager.pool(
+            size=1,
+            reuse=True,
+            exit_fast_if_exception=ValueError,
+            indicate_fast_exit=RuntimeError,
+        )
+        shutdown.callback(explicit.kill)
+        assert_type(explicit.exit_fast_if_exception, Union[bool, Type[BaseException]])
+        assert_type(explicit.exit_fast_if_exception, bool)  # E: [assert-type]
+        assert_type(explicit.indicate_fast_exit, Union[bool, Type[BaseException]])
+        assert_type(explicit.indicate_fast_exit, bool)  # E: [assert-type]
+        assert explicit.exit_fast_if_exception is ValueError
+        assert explicit.indicate_fast_exit is RuntimeError
+
+        defaults = manager.pool(size=1, reuse=True)
+        shutdown.callback(defaults.kill)
+        assert defaults.exit_fast_if_exception is True
+        assert defaults.indicate_fast_exit is True
+
+        invalid_exit = manager.pool(size=1, reuse=True, exit_fast_if_exception=object)  # E: [arg-type]
+        shutdown.callback(invalid_exit.kill)
+
+        invalid_indicate = manager.pool(size=1, reuse=True, indicate_fast_exit=object)  # E: [arg-type]
+        shutdown.callback(invalid_indicate.kill)
+
+        invalid_exit_string = manager.pool(size=1, reuse=True, exit_fast_if_exception='invalid')  # E: [arg-type]
+        shutdown.callback(invalid_exit_string.kill)
+
+        invalid_indicate_instance = manager.pool(size=1, reuse=True, indicate_fast_exit=ValueError())  # E: [arg-type]
+        shutdown.callback(invalid_indicate_instance.kill)
+
+        fast_pool = manager.pool(size=1, reuse=True)
+        fast_result = fast_pool.kill(fast=True)
+        reveal_type(fast_result)  # R: builtins.bool
+        assert fast_result is False

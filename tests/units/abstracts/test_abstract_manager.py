@@ -1439,3 +1439,30 @@ def test_closed_calls_read_fresh_state(monkeypatch, first_method, second_method)
     ]
     first.kill.assert_called_once_with()
     second.kill.assert_called_once_with()
+
+
+def test_pool_forwards_fast_exit_settings(tmp_path):
+    """Pass both fast-exit settings from the manager factory to the created pool.
+
+    The default values must stay enabled, while explicitly supplied values must
+    be preserved by identity rather than replaced or coerced.
+    """
+    manager = LocalManager(tmp_path, None)
+    default = manager.pool(size=1, reuse=True)
+    try:
+        assert default.exit_fast_if_exception is True
+        assert default.indicate_fast_exit is True
+    finally:
+        default.kill()
+
+    explicit = manager.pool(
+        size=1,
+        reuse=True,
+        exit_fast_if_exception=ValueError,
+        indicate_fast_exit=RuntimeError,
+    )
+    try:
+        assert explicit.exit_fast_if_exception is ValueError
+        assert explicit.indicate_fast_exit is RuntimeError
+    finally:
+        explicit.kill()

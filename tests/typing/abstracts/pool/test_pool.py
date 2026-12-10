@@ -5,6 +5,7 @@ from shlex import join as shell_join
 from typing import List, Type, Union
 
 import pytest
+from typing_extensions import assert_type
 
 from throng.abstracts.pool.pool import IsolatePool
 from throng.extensions.local.manager import LocalManager
@@ -70,3 +71,27 @@ def test_pool_contract(tmp_path: Path) -> None:
         assert future.done.is_set()
         assert isinstance(future.exception, TypeError)
         assert future.results == []
+
+
+@pytest.mark.mypy_testing
+def test_pool_fast_exit_contract(tmp_path: Path) -> None:
+    """Check the types of the fast-exit settings and the boolean kill result."""
+    manager = LocalManager(tmp_path, None)
+    pool: IsolatePool = manager.pool(
+        size=1,
+        reuse=True,
+        exit_fast_if_exception=ValueError,
+        indicate_fast_exit=RuntimeError,
+    )
+
+    try:
+        assert_type(pool.exit_fast_if_exception, Union[bool, Type[BaseException]])
+        assert_type(pool.exit_fast_if_exception, bool)  # E: [assert-type]
+        assert_type(pool.indicate_fast_exit, Union[bool, Type[BaseException]])
+        assert_type(pool.indicate_fast_exit, bool)  # E: [assert-type]
+        result = pool.kill(fast=True)
+        reveal_type(result)  # R: builtins.bool
+        assert result is False
+    finally:
+        if not pool.killed:
+            pool.kill()

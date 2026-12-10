@@ -5,6 +5,7 @@ from shlex import join as shell_join
 from typing import List, Type, Union
 
 import pytest
+from typing_extensions import assert_type
 
 from throng.abstracts.pool.pool import IsolatePool
 from throng.extensions.local.manager import LocalManager
@@ -84,8 +85,10 @@ def test_pool_fast_exit_contract(tmp_path: Path) -> None:
     )
 
     try:
-        reveal_type(pool.exit_fast_if_exception)  # R: Union[builtins.bool, type[builtins.BaseException]]
-        reveal_type(pool.indicate_fast_exit)  # R: Union[builtins.bool, type[builtins.BaseException]]
+        assert_type(pool.exit_fast_if_exception, Union[bool, Type[BaseException]])
+        assert_type(pool.exit_fast_if_exception, bool)  # E: [assert-type]
+        assert_type(pool.indicate_fast_exit, Union[bool, Type[BaseException]])
+        assert_type(pool.indicate_fast_exit, bool)  # E: [assert-type]
         result = pool.kill(fast=True)
         reveal_type(result)  # R: builtins.bool
         assert result is False

@@ -19,7 +19,7 @@ from throng.errors import (
 
 
 class IsolatePool:
-    def __init__(self, manager: 'AbstractManager', size: int, reuse: bool, state: Optional[bytes], infrastructure_retries: int, exit_fast_if_exception: Union[bool, Type[BaseException]], indicate_fast_exit: Union[bool, Type[BaseException]]) -> None:  # noqa: PLR0913
+    def __init__(self, manager: 'AbstractManager', size: int, reuse: bool, state: Optional[bytes], infrastructure_retries: int, exit_fast_if_exception: Union[bool, Type[BaseException]], indicate_fast_exit: Union[bool, Type[BaseException]], original_exit_exception_wins: bool) -> None:  # noqa: PLR0913
         if size <= 0:
             raise ValueError(f'Isolate pool size must be at least 1, got {size!r}.')
         if infrastructure_retries <= 0:
@@ -31,6 +31,7 @@ class IsolatePool:
         self.infrastructure_retries = infrastructure_retries
         self.exit_fast_if_exception = exit_fast_if_exception
         self.indicate_fast_exit = indicate_fast_exit
+        self.original_exit_exception_wins = original_exit_exception_wins
         self.lock = Lock()
 
         self.threads = []
@@ -52,11 +53,21 @@ class IsolatePool:
         return self
 
     def __exit__(self, exc_type: Optional[Type[BaseException]], exc_value: Optional[BaseException], traceback: Optional[TracebackType]) -> None:
-        if exc_type is not None and (self.exit_fast_if_exception is True or (not isinstance(self.exit_fast_if_exception, bool) and issubclass(exc_type, self.exit_fast_if_exception))):
-            if self.kill(fast=True):
+        if exc_value is not None and (self.exit_fast_if_exception is True or (not isinstance(self.exit_fast_if_exception, bool) and isinstance(exc_value, self.exit_fast_if_exception))):
+            try:
+                killed_fast = self.kill(fast=True)
+            except BaseException as exception:
+                if self.original_exit_exception_wins:
+                    raise exc_value from exception
+                raise exception from exc_value
+            if killed_fast:
                 if self.indicate_fast_exit is True:
+                    if self.original_exit_exception_wins:
+                        raise exc_value from FastExitError('The isolate pool exited quickly because an exception was raised inside its context; queued tasks were cancelled.')
                     raise FastExitError('The isolate pool exited quickly because an exception was raised inside its context; queued tasks were cancelled.') from exc_value
                 if not isinstance(self.indicate_fast_exit, bool):
+                    if self.original_exit_exception_wins:
+                        raise exc_value from self.indicate_fast_exit
                     raise self.indicate_fast_exit from exc_value
         else:
             self.kill()

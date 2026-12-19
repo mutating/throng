@@ -392,13 +392,17 @@ with manager.pool(size=4, reuse=False) as pool:  # a fresh isolate per task
 
 `kill(fast=True)` stops the pool without waiting for queued tasks. Tasks that have not started yet are discarded, their futures are completed with `FastExitError`, and the method returns `True` if at least one task was skipped. Tasks that are already running are allowed to finish. A normal `kill()` still waits for every accepted task and returns `False`.
 
-The context manager exposes the same behavior through two options:
+The context manager exposes the same behavior through three options:
 
 - `exit_fast_if_exception` — `True` (default), `False`, or an exception class. A class enables fast shutdown only for that exception and its subclasses.
-- `indicate_fast_exit` — controls what is raised when tasks were skipped:
-  - `True` (default) — raise `FastExitError` from the original exception;
-  - `False` — re-raise the original exception unchanged;
-  - an exception class — raise that class from the original exception.
+- `indicate_fast_exit` — selects the indicator fast shutdown raises when tasks were skipped:
+  - `True` (default) — `FastExitError`;
+  - `False` — no indicator; the original exception escapes;
+  - an exception class — an instance of that class.
+- `original_exit_exception_wins` — `True` (default) or `False`. When the body raises and shutdown also produces an error that would otherwise replace it — the `FastExitError`/`indicate_fast_exit` indicator or an isolate cleanup failure — this chooses which one escapes the `with` block:
+  - `True` — the original exception propagates and the indicator becomes its `__cause__`;
+  - `False` — the indicator propagates and the original exception becomes its `__cause__`.
+  The original exception escapes unchanged regardless of this option when `indicate_fast_exit=False` or when no task was skipped.
 
 ```python
 with manager.pool(
@@ -406,11 +410,12 @@ with manager.pool(
     reuse=True,
     exit_fast_if_exception=TimeoutError,
     indicate_fast_exit=RuntimeError,
+    original_exit_exception_wins=False,
 ) as pool:
     ...
 ```
 
-If no task was actually skipped, the original exception is propagated regardless of `indicate_fast_exit`.
+If no task was actually skipped, the original exception is propagated regardless of `indicate_fast_exit` or `original_exit_exception_wins`.
 
 
 ## Plugins

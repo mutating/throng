@@ -139,19 +139,23 @@ def test_manager_pool_fast_exit_argument_types(tmp_path: Path) -> None:
             reuse=True,
             exit_fast_if_exception=ValueError,
             indicate_fast_exit=RuntimeError,
+            original_exit_exception_wins=False,
         )
         shutdown.callback(explicit.kill)
         assert_type(explicit.exit_fast_if_exception, Union[bool, Type[BaseException]])
         assert_type(explicit.exit_fast_if_exception, bool)  # E: [assert-type]
         assert_type(explicit.indicate_fast_exit, Union[bool, Type[BaseException]])
         assert_type(explicit.indicate_fast_exit, bool)  # E: [assert-type]
+        assert_type(explicit.original_exit_exception_wins, bool)
         assert explicit.exit_fast_if_exception is ValueError
         assert explicit.indicate_fast_exit is RuntimeError
+        assert explicit.original_exit_exception_wins is False
 
         defaults = manager.pool(size=1, reuse=True)
         shutdown.callback(defaults.kill)
         assert defaults.exit_fast_if_exception is True
         assert defaults.indicate_fast_exit is True
+        assert defaults.original_exit_exception_wins is True
 
         invalid_exit = manager.pool(size=1, reuse=True, exit_fast_if_exception=object)  # E: [arg-type]
         shutdown.callback(invalid_exit.kill)
@@ -164,6 +168,12 @@ def test_manager_pool_fast_exit_argument_types(tmp_path: Path) -> None:
 
         invalid_indicate_instance = manager.pool(size=1, reuse=True, indicate_fast_exit=ValueError())  # E: [arg-type]
         shutdown.callback(invalid_indicate_instance.kill)
+
+        invalid_wins = manager.pool(size=1, reuse=True, original_exit_exception_wins=object)  # E: [arg-type]
+        shutdown.callback(invalid_wins.kill)
+
+        invalid_wins_string = manager.pool(size=1, reuse=True, original_exit_exception_wins='invalid')  # E: [arg-type]
+        shutdown.callback(invalid_wins_string.kill)
 
         fast_pool = manager.pool(size=1, reuse=True)
         fast_result = fast_pool.kill(fast=True)

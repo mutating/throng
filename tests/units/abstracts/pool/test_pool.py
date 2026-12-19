@@ -8,6 +8,7 @@ from queue import Empty, Queue
 from shlex import join as shell_join
 from sqlite3 import connect
 from threading import Barrier, Event, current_thread, get_ident
+from types import SimpleNamespace
 
 import pytest
 from cantok import DefaultToken
@@ -288,12 +289,15 @@ def test_pool_context_manager_shuts_down_workers(tmp_path, error_type):
 
 
 @pytest.mark.parametrize('error_type', [RuntimeError, KeyboardInterrupt, SystemExit])
-def test_pool_context_manager_exits_fast_on_exception(monkeypatch, tmp_path, error_type):
-    """Cancel queued work and replace the body exception with FastExitError by default.
+@pytest.mark.parametrize('wins', [True, False])
+def test_pool_context_manager_exits_fast_on_exception(monkeypatch, tmp_path, wins, error_type):
+    """Cancel queued work and shape the exception escaping the context.
 
-    The worker is blocked in the first command, so the second command is still
-    queued when the context exits. Releasing it while the queue is drained keeps
-    shutdown deterministic without racing the worker.
+    With original_exit_exception_wins (the default) the body exception propagates
+    and FastExitError becomes its cause; otherwise FastExitError propagates and the
+    body exception becomes its cause. The worker is blocked in the first command, so
+    the second command is still queued when the context exits. Releasing it while the
+    queue is drained keeps shutdown deterministic without racing the worker.
     """
     started, release = Event(), Event()
     python = Path(sys.executable).as_posix()
@@ -308,7 +312,7 @@ def test_pool_context_manager_exits_fast_on_exception(monkeypatch, tmp_path, err
         return original_run(isolate, command, **options)
 
     monkeypatch.setattr(DirectoriesIsolate, '_run', execute)
-    pool = DirectoriesManager(tmp_path).pool(size=1, reuse=True)
+    pool = DirectoriesManager(tmp_path).pool(size=1, reuse=True, original_exit_exception_wins=wins)
     failure = error_type('pool context body failed')
     original_get_nowait = pool.queue.get_nowait
 
@@ -318,7 +322,7 @@ def test_pool_context_manager_exits_fast_on_exception(monkeypatch, tmp_path, err
         return future
 
     monkeypatch.setattr(pool.queue, 'get_nowait', take_and_release)
-    expectation = pytest.raises(FastExitError)
+    expectation = pytest.raises(error_type if wins else FastExitError)
     try:
         with expectation as caught, pool:
             blocking_future = pool.run(blocking)
@@ -326,8 +330,14 @@ def test_pool_context_manager_exits_fast_on_exception(monkeypatch, tmp_path, err
             queued_future = pool.run(queued)
             raise failure
 
-        assert caught.value.__cause__ is failure
-        assert str(caught.value) == 'The isolate pool exited quickly because an exception was raised inside its context; queued tasks were cancelled.'
+        fast_exit_message = 'The isolate pool exited quickly because an exception was raised inside its context; queued tasks were cancelled.'
+        if wins:
+            assert caught.value is failure
+            assert isinstance(caught.value.__cause__, FastExitError)
+            assert str(caught.value.__cause__) == fast_exit_message
+        else:
+            assert caught.value.__cause__ is failure
+            assert str(caught.value) == fast_exit_message
         assert blocking_future.done.is_set()
         assert blocking_future.exception is None
         assert queued_future.done.is_set()
@@ -341,16 +351,1384 @@ def test_pool_context_manager_exits_fast_on_exception(monkeypatch, tmp_path, err
             pool.kill()
 
 
+@pytest.mark.parametrize('error_type', [RuntimeError, KeyboardInterrupt, SystemExit])
+@pytest.mark.parametrize('wins', [True, False])
+def test_pool_context_exits_fast_on_exception_reuse_false(monkeypatch, tmp_path, wins, error_type):
+    """Shape the escaping exception per wins even when every task gets a fresh isolate.
+
+    With reuse=False the pool keeps no stable isolate — cleanup runs through the
+    per-task scope instead of the worker's reset — so ``creators[i].isolate``
+    stays None. The fast exit must still cancel the queued task and let
+    original_exit_exception_wins decide the escape exactly as in the reuse=True
+    lifecycle, proving wins is orthogonal to the isolate-reuse mode.
+    """
+    started, release = Event(), Event()
+    python = Path(sys.executable).as_posix()
+    blocking = shell_join([python, '-c', "print('blocking')"])
+    queued = shell_join([python, '-c', "print('queued')"])
+    original_run = DirectoriesIsolate._run
+
+    def execute(isolate, command, **options):
+        if command == blocking:
+            started.set()
+            assert release.wait(10)
+        return original_run(isolate, command, **options)
+
+    monkeypatch.setattr(DirectoriesIsolate, '_run', execute)
+    pool = DirectoriesManager(tmp_path).pool(size=1, reuse=False, original_exit_exception_wins=wins)
+    failure = error_type('pool context body failed')
+    original_get_nowait = pool.queue.get_nowait
+
+    def take_and_release():
+        future = original_get_nowait()
+        release.set()
+        return future
+
+    monkeypatch.setattr(pool.queue, 'get_nowait', take_and_release)
+    fast_exit_message = 'The isolate pool exited quickly because an exception was raised inside its context; queued tasks were cancelled.'
+    expectation = pytest.raises(error_type if wins else FastExitError)
+    try:
+        with expectation as caught, pool:
+            blocking_future = pool.run(blocking)
+            assert started.wait(10)
+            queued_future = pool.run(queued)
+            raise failure
+
+        # No stable isolate exists under reuse=False; cleanup went through the scope.
+        assert all(creator.isolate is None for creator in pool.creators)
+        if wins:
+            assert caught.value is failure
+            assert isinstance(caught.value.__cause__, FastExitError)
+            assert str(caught.value.__cause__) == fast_exit_message
+        else:
+            assert caught.value.__cause__ is failure
+            assert str(caught.value) == fast_exit_message
+        assert blocking_future.done.is_set()
+        assert blocking_future.exception is None
+        assert queued_future.done.is_set()
+        assert isinstance(queued_future.exception, FastExitError)
+        assert pool.killed
+        assert all(not thread.is_alive() for thread in pool.threads)
+    finally:
+        release.set()
+        if not pool.killed:
+            pool.kill()
+
+
+@pytest.mark.parametrize('trigger', ['kill-in-body', 'reentry'])
+@pytest.mark.parametrize('wins', [True, False])
+def test_pool_exit_cannot_kill_again_shaped_per_wins(tmp_path, wins, trigger):
+    """Shape the escape when shutdown was already requested before __exit__ runs.
+
+    Whether the body calls pool.kill() itself or the pool is re-entered after a
+    first clean exit, the kill(fast=True) inside __exit__ meets
+    CannotKillAgainError. original_exit_exception_wins then decides whether the
+    body exception or that shutdown error leads the escape.
+    """
+    pool = LocalManager(tmp_path, None).pool(size=1, reuse=True, original_exit_exception_wins=wins)
+    failure = RuntimeError('body failed')
+    expectation = pytest.raises(RuntimeError if wins else CannotKillAgainError)
+    try:
+        if trigger == 'reentry':
+            with pool:
+                pass
+        with expectation as caught, pool:
+            if trigger == 'kill-in-body':
+                pool.kill()
+            raise failure
+
+        if wins:
+            assert caught.value is failure
+            assert isinstance(caught.value.__cause__, CannotKillAgainError)
+        else:
+            assert isinstance(caught.value, CannotKillAgainError)
+            assert caught.value.__cause__ is failure
+    finally:
+        if not pool.killed:
+            pool.kill()
+
+
+@pytest.mark.parametrize('indicate', [True, RuntimeError])
+@pytest.mark.parametrize('wins', [True, False])
+def test_pool_context_class_match_shapes_per_wins_and_indicate(monkeypatch, tmp_path, wins, indicate):
+    """Shape the escape when the fast-exit gate is a class the body exception matches.
+
+    exit_fast_if_exception=ValueError with a UnicodeError body matches through
+    subclassing, so the fast path runs and original_exit_exception_wins decides
+    whether the body exception or the indicator leads. This pins the class gate
+    together with the shaping, a combination no single-flag test covers.
+    """
+    started, release = Event(), Event()
+    python = Path(sys.executable).as_posix()
+    first = shell_join([python, '-c', "print('first')"])
+    second = shell_join([python, '-c', "print('second')"])
+    original_run = LocalIsolate._run
+
+    def execute(isolate, command, **options):
+        if command == first:
+            started.set()
+            assert release.wait(10)
+        return original_run(isolate, command, **options)
+
+    monkeypatch.setattr(LocalIsolate, '_run', execute)
+    pool = LocalManager(tmp_path, None).pool(
+        size=1,
+        reuse=True,
+        exit_fast_if_exception=ValueError,
+        indicate_fast_exit=indicate,
+        original_exit_exception_wins=wins,
+    )
+    original_get_nowait = pool.queue.get_nowait
+
+    def drain_then_release():
+        try:
+            return original_get_nowait()
+        except Empty:
+            release.set()
+            raise
+
+    monkeypatch.setattr(pool.queue, 'get_nowait', drain_then_release)
+    failure = UnicodeError('body failed')
+    fast_exit_message = 'The isolate pool exited quickly because an exception was raised inside its context; queued tasks were cancelled.'
+    expected_type = UnicodeError if wins else (FastExitError if indicate is True else indicate)
+    expectation = pytest.raises(expected_type)
+    try:
+        with expectation as caught, pool:
+            pool.run(first)
+            assert started.wait(10)
+            pool.run(second)
+            raise failure
+
+        if wins:
+            assert caught.value is failure
+            cause = caught.value.__cause__
+            assert isinstance(cause, FastExitError if indicate is True else indicate)
+            if indicate is True:
+                assert str(cause) == fast_exit_message
+        else:
+            assert caught.value.__cause__ is failure
+            if indicate is True:
+                assert str(caught.value) == fast_exit_message
+    finally:
+        release.set()
+        if not pool.killed:
+            pool.kill()
+
+
+@pytest.mark.parametrize('wins', [True, False])
+def test_pool_context_fast_kill_cancel_and_cleanup_error_shape_per_wins(monkeypatch, tmp_path, wins):  # noqa: PLR0915
+    """A cleanup failure outranks the fast-exit indicator and is shaped by wins.
+
+    kill(fast=True) first cancels the queued task, then the worker's reset()
+    raises during isolate cleanup, so kill() raises an ExceptionGroup before it
+    can return killed_fast — the FastExitError indicator never escapes. With
+    original_exit_exception_wins the body exception then leads (cleanup failure
+    as its cause); otherwise the cleanup failure leads.
+    """
+    started, release = Event(), Event()
+    python = Path(sys.executable).as_posix()
+    blocking = shell_join([python, '-c', "print('blocking')"])
+    queued = shell_join([python, '-c', "print('queued')"])
+    original_run = DirectoriesIsolate._run
+
+    def execute(isolate, command, **options):
+        if command == blocking:
+            started.set()
+            assert release.wait(10)
+        return original_run(isolate, command, **options)
+
+    monkeypatch.setattr(DirectoriesIsolate, '_run', execute)
+    pool = DirectoriesManager(tmp_path).pool(size=1, reuse=True, original_exit_exception_wins=wins)
+    cleanup_error = OSError('cleanup failed')
+    original_get_nowait = pool.queue.get_nowait
+
+    def take_and_release():
+        future = original_get_nowait()
+        release.set()
+        return future
+
+    monkeypatch.setattr(pool.queue, 'get_nowait', take_and_release)
+    failure = RuntimeError('body failed')
+    cleanup_type = ExceptionGroup if sys.version_info >= (3, 11) else OSError
+    expectation = pytest.raises(RuntimeError if wins else cleanup_type)
+    try:
+        with expectation as caught, pool:
+            blocking_future = pool.run(blocking)
+            assert started.wait(10)
+            queued_future = pool.run(queued)
+            isolate = pool.creators[0].isolate
+            close = isolate.kill
+
+            def fail_close():
+                close()
+                raise cleanup_error
+
+            monkeypatch.setattr(isolate, 'kill', fail_close)
+            raise failure
+
+        # The queued task was cancelled during the drain, before the cleanup failure.
+        assert queued_future.done.is_set()
+        assert isinstance(queued_future.exception, FastExitError)
+        assert blocking_future.done.is_set()
+        assert blocking_future.exception is None
+        cleanup = caught.value.__cause__ if wins else caught.value
+        if wins:
+            assert caught.value is failure
+        else:
+            assert caught.value.__cause__ is failure
+        if sys.version_info >= (3, 11):
+            assert cleanup.exceptions == (cleanup_error,)
+        else:
+            assert cleanup is cleanup_error
+    finally:
+        release.set()
+        if not pool.killed:
+            pool.kill()
+
+
+@pytest.mark.parametrize('wins', [True, False])
+def test_pool_context_slow_shutdown_cleanup_error_ignores_wins(monkeypatch, tmp_path, wins):
+    """A cleanup failure on the slow-shutdown branch escapes without wins shaping.
+
+    With exit_fast_if_exception=False (or a non-matching class) __exit__ takes the
+    else branch and calls the slow kill() with no try/except, so a cleanup failure
+    propagates as-is for both wins values and the body exception is only its
+    implicit context — wins never applies here.
+    """
+    pool = DirectoriesManager(tmp_path).pool(
+        size=1, reuse=True, exit_fast_if_exception=False, original_exit_exception_wins=wins,
+    )
+    command = shell_join([Path(sys.executable).as_posix(), '-c', 'pass'])
+    cleanup_error = OSError('cleanup failed')
+    failure = RuntimeError('body failed')
+    cleanup_type = ExceptionGroup if sys.version_info >= (3, 11) else OSError
+    try:
+        future = pool.run(command)
+        future.wait()
+        isolate = pool.creators[0].isolate
+        close = isolate.kill
+
+        def fail_close():
+            close()
+            raise cleanup_error
+
+        monkeypatch.setattr(isolate, 'kill', fail_close)
+        with pytest.raises(cleanup_type) as caught, pool:
+            raise failure
+
+        assert caught.value.__cause__ is None
+        assert caught.value.__context__ is failure
+        if sys.version_info >= (3, 11):
+            assert caught.value.exceptions == (cleanup_error,)
+        else:
+            assert caught.value is cleanup_error
+        assert future.exception is None
+        assert not isolate.path.exists()
+    finally:
+        if not pool.killed:
+            pool.kill()
+
+
+@pytest.mark.parametrize('indicate', [True, RuntimeError])
+def test_pool_default_pool_differs_from_legacy_wins_false(monkeypatch, tmp_path, indicate):
+    """A pool built without the kwarg uses the new default, not the legacy escape.
+
+    Users who relied on the pre-feature default (the indicator leading) must now
+    pass original_exit_exception_wins=False explicitly. A queued task is dropped
+    so the indicator fires: the no-kwarg pool lets the body exception lead, while
+    the wins=False pool lets the indicator lead — the two escapes differ.
+    """
+    started, release = Event(), Event()
+    python = Path(sys.executable).as_posix()
+    first = shell_join([python, '-c', "print('first')"])
+    second = shell_join([python, '-c', "print('second')"])
+    original_run = LocalIsolate._run
+
+    def execute(isolate, command, **options):
+        if command == first:
+            started.set()
+            assert release.wait(10)
+        return original_run(isolate, command, **options)
+
+    monkeypatch.setattr(LocalIsolate, '_run', execute)
+    manager = LocalManager(tmp_path, None)
+    failure = RuntimeError('body failed')
+
+    def escape(legacy):
+        # The default case builds the pool without the kwarg at all, so the
+        # factory default itself is what gets pinned, not an explicit True.
+        options = {} if legacy is False else {'original_exit_exception_wins': False}
+        pool = manager.pool(size=1, reuse=True, indicate_fast_exit=indicate, **options)
+        original_get_nowait = pool.queue.get_nowait
+
+        def drain_then_release():
+            try:
+                return original_get_nowait()
+            except Empty:
+                release.set()
+                raise
+
+        monkeypatch.setattr(pool.queue, 'get_nowait', drain_then_release)
+        started.clear()
+        release.clear()
+        expectation = pytest.raises(RuntimeError if legacy is False else (FastExitError if indicate is True else indicate))
+        try:
+            with expectation as caught, pool:
+                pool.run(first)
+                assert started.wait(10)
+                pool.run(second)
+                raise failure
+            return caught.value
+        finally:
+            release.set()
+            if not pool.killed:
+                pool.kill()
+
+    default_escape = escape(False)
+    assert default_escape is failure
+    legacy_escape = escape(True)
+    assert legacy_escape.__cause__ is failure
+    assert isinstance(legacy_escape, FastExitError if indicate is True else indicate)
+
+
+@pytest.mark.parametrize('wins', [True, False])
+def test_pool_exit_reports_keyboard_interrupt_from_fast_kill(monkeypatch, tmp_path, wins):
+    """A KeyboardInterrupt raised inside kill(fast=True) is shaped by wins.
+
+    kill() defers the interrupt until cleanup and joins finish, then re-raises
+    it. Because that happens inside __exit__'s try/except, wins decides whether
+    the body exception or the interrupt leads: wins=True lets the body escape
+    with the interrupt as its cause, wins=False lets the interrupt escape with
+    the body as its cause. The queued task is still cancelled by the drain.
+    """
+    started, release = Event(), Event()
+    python = Path(sys.executable).as_posix()
+    blocking = shell_join([python, '-c', "print('blocking')"])
+    queued = shell_join([python, '-c', "print('queued')"])
+    original_run = DirectoriesIsolate._run
+
+    def execute(isolate, command, **options):
+        if command == blocking:
+            started.set()
+            assert release.wait(10)
+        return original_run(isolate, command, **options)
+
+    monkeypatch.setattr(DirectoriesIsolate, '_run', execute)
+    pool = DirectoriesManager(tmp_path).pool(size=1, reuse=True, original_exit_exception_wins=wins)
+    original_get_nowait = pool.queue.get_nowait
+
+    def take_and_release():
+        future = original_get_nowait()
+        release.set()
+        return future
+
+    monkeypatch.setattr(pool.queue, 'get_nowait', take_and_release)
+    interrupt = KeyboardInterrupt('interrupt during shutdown')
+    original_wait = pool.worker_finished[0].wait
+    waits = []
+
+    def wait_with_interrupt():
+        waits.append(None)
+        if len(waits) == 1:
+            raise interrupt
+        return original_wait()
+
+    monkeypatch.setattr(pool.worker_finished[0], 'wait', wait_with_interrupt)
+    failure = RuntimeError('pool context body failed')
+    expectation = pytest.raises(RuntimeError if wins else KeyboardInterrupt)
+    try:
+        with expectation as caught, pool:
+            blocking_future = pool.run(blocking)
+            assert started.wait(10)
+            queued_future = pool.run(queued)
+            raise failure
+
+        assert len(waits) == 2
+        if wins:
+            assert caught.value is failure
+            assert caught.value.__cause__ is interrupt
+        else:
+            assert caught.value is interrupt
+            assert caught.value.__cause__ is failure
+        assert blocking_future.done.is_set()
+        assert blocking_future.exception is None
+        assert queued_future.done.is_set()
+        assert isinstance(queued_future.exception, FastExitError)
+        assert all(not thread.is_alive() for thread in pool.threads)
+    finally:
+        release.set()
+        if not pool.killed:
+            pool.kill()
+
+
+@pytest.mark.parametrize('wins', [True, False])
+def test_pool_exit_chains_keyboard_interrupt_with_cleanup_error(monkeypatch, tmp_path, wins):  # noqa: PLR0915
+    """A deferred interrupt plus a cleanup failure during one fast shutdown.
+
+    kill() raises ``interrupted from cleanup_error`` when both happen. Inside
+    __exit__ wins then re-links the escape: wins=True surfaces the body exception
+    with the interrupt as its cause (the cleanup failure stays reachable through
+    the interrupt), while wins=False surfaces the interrupt with the body as its
+    cause — and because that re-raise overwrites the interrupt's own __cause__,
+    the cleanup failure drops out of the explicit chain. This pins that loss.
+    """
+    started, release = Event(), Event()
+    python = Path(sys.executable).as_posix()
+    blocking = shell_join([python, '-c', "print('blocking')"])
+    queued = shell_join([python, '-c', "print('queued')"])
+    original_run = DirectoriesIsolate._run
+
+    def execute(isolate, command, **options):
+        if command == blocking:
+            started.set()
+            assert release.wait(10)
+        return original_run(isolate, command, **options)
+
+    monkeypatch.setattr(DirectoriesIsolate, '_run', execute)
+    pool = DirectoriesManager(tmp_path).pool(size=1, reuse=True, original_exit_exception_wins=wins)
+    original_get_nowait = pool.queue.get_nowait
+
+    def take_and_release():
+        future = original_get_nowait()
+        release.set()
+        return future
+
+    monkeypatch.setattr(pool.queue, 'get_nowait', take_and_release)
+    cleanup_error = OSError('cleanup failed')
+    isolate = None
+    interrupt = KeyboardInterrupt('interrupt during shutdown')
+    waits = []
+    failure = RuntimeError('pool context body failed')
+    expectation = pytest.raises(RuntimeError if wins else KeyboardInterrupt)
+    try:
+        with expectation as caught, pool:
+            blocking_future = pool.run(blocking)
+            assert started.wait(10)
+            queued_future = pool.run(queued)
+            isolate = pool.creators[0].isolate
+            close = isolate.kill
+
+            def fail_close():
+                close()
+                raise cleanup_error
+
+            monkeypatch.setattr(isolate, 'kill', fail_close)
+            original_wait = pool.worker_finished[0].wait
+
+            def wait_with_interrupt():
+                waits.append(None)
+                if len(waits) == 1:
+                    raise interrupt
+                return original_wait()
+
+            monkeypatch.setattr(pool.worker_finished[0], 'wait', wait_with_interrupt)
+            raise failure
+
+        assert len(waits) == 2
+        if wins:
+            assert caught.value is failure
+            assert caught.value.__cause__ is interrupt
+            cause_of_interrupt = interrupt.__cause__
+            assert isinstance(cause_of_interrupt, ExceptionGroup if sys.version_info >= (3, 11) else OSError)
+        else:
+            assert caught.value is interrupt
+            assert caught.value.__cause__ is failure
+        assert blocking_future.done.is_set()
+        assert blocking_future.exception is None
+        assert queued_future.done.is_set()
+        assert isinstance(queued_future.exception, FastExitError)
+    finally:
+        release.set()
+        if not pool.killed:
+            pool.kill()
+
+
+@pytest.mark.parametrize('wins', [True, False])
+def test_pool_exit_slow_path_reports_kill_time_interrupt_after_body_interrupt(monkeypatch, tmp_path, wins):
+    """On the slow branch a kill-time interrupt replaces the body exception.
+
+    With exit_fast_if_exception=False __exit__ calls the slow kill() with no
+    try/except, so wins never applies. A KeyboardInterrupt raised during that
+    kill is deferred until cleanup and joins finish, then escapes on its own —
+    the body exception is only its implicit context. Both wins values behave the
+    same, pinning that wins is inert on this branch.
+    """
+    gate = Barrier(2, timeout=10)
+    original_run = DirectoriesIsolate._run
+
+    def execute(isolate, command, **options):
+        gate.wait()
+        return original_run(isolate, command, **options)
+
+    monkeypatch.setattr(DirectoriesIsolate, '_run', execute)
+    pool = DirectoriesManager(tmp_path).pool(size=1, reuse=True, exit_fast_if_exception=False, original_exit_exception_wins=wins)
+    command = shell_join([Path(sys.executable).as_posix(), '-c', "print('completed')"])
+    interrupt = KeyboardInterrupt('kill-time interrupt')
+    original_wait = pool.worker_finished[0].wait
+    waits = []
+
+    def wait_with_interrupt():
+        waits.append(None)
+        if len(waits) == 1:
+            raise interrupt
+        return original_wait()
+
+    monkeypatch.setattr(pool.worker_finished[0], 'wait', wait_with_interrupt)
+    body_error = RuntimeError('body failed')
+    try:
+        future = pool.run(command)
+        gate.wait()
+        with pytest.raises(KeyboardInterrupt) as caught, pool:
+            raise body_error
+
+        assert len(waits) == 2
+        assert caught.value is interrupt
+        assert caught.value.__cause__ is None
+        assert caught.value.__context__ is body_error
+        assert future.done.is_set()
+        assert future.exception is None
+        assert all(not thread.is_alive() for thread in pool.threads)
+    finally:
+        if not pool.killed:
+            gate.abort()
+            pool.kill()
+
+
+@pytest.mark.parametrize('wins', [True, False])
+def test_pool_cleanup_error_below_py311_shapes_with_wins(monkeypatch, tmp_path, wins):
+    """Shape the escape with a single (non-grouped) cleanup failure on Python <3.11.
+
+    kill() wraps cleanup failures in an ExceptionGroup only on 3.11+; below that
+    it raises the first failure bare. Forcing version_info below 3.11 exercises
+    that branch: wins still decides whether the body exception or the cleanup
+    failure leads, just with a plain OSError instead of a group.
+    """
+    pool = DirectoriesManager(tmp_path).pool(size=1, reuse=True, original_exit_exception_wins=wins)
+    command = shell_join([Path(sys.executable).as_posix(), '-c', 'pass'])
+    cleanup_error = OSError('cleanup failed')
+    failure = RuntimeError('body failed')
+    try:
+        future = pool.run(command)
+        future.wait()
+        isolate = pool.creators[0].isolate
+        close = isolate.kill
+
+        def fail_close():
+            close()
+            raise cleanup_error
+
+        monkeypatch.setattr(isolate, 'kill', fail_close)
+        # Pretend to run below 3.11 so kill() raises the bare first cleanup error.
+        monkeypatch.setattr(pool_module, 'sys', SimpleNamespace(version_info=(3, 10)))
+        with pytest.raises(RuntimeError if wins else OSError) as caught, pool:
+            raise failure
+
+        cleanup = caught.value.__cause__ if wins else caught.value
+        assert cleanup is cleanup_error
+        if wins:
+            assert caught.value is failure
+        else:
+            assert caught.value.__cause__ is failure
+        assert future.exception is None
+    finally:
+        if not pool.killed:
+            pool.kill()
+
+
+def test_pool_exit_reads_exc_value_not_exc_type(tmp_path):
+    """__exit__ keys the fast shutdown off exc_value, not exc_type.
+
+    The guard changed from ``exc_type is not None`` to ``exc_value is not None``.
+    A direct call with a type but no value (which a real ``with`` never produces)
+    must therefore take the slow branch and drain the queued task instead of
+    cancelling it — the one behaviour that distinguishes the two conditions.
+    """
+    pool = DirectoriesManager(tmp_path).pool(size=1, reuse=True)
+    command = shell_join([Path(sys.executable).as_posix(), '-c', "print('drained')"])
+    try:
+        future = pool.run(command)
+        # exc_type set but exc_value None -> slow branch, queued work drains.
+        assert pool.__exit__(ValueError, None, None) is None
+        assert future.done.is_set()
+        assert future.exception is None
+        assert [result.stdout for result in future.results] == ['drained\n']
+        assert pool.killed
+        assert all(not thread.is_alive() for thread in pool.threads)
+    finally:
+        if not pool.killed:
+            pool.kill()
+
+
+def test_pool_separates_retry_reset_error_from_final_cleanup_error(monkeypatch, tmp_path):
+    """A retry-reset failure and a final cleanup failure travel separate channels.
+
+    The first isolate loses its worker mid-run and fails to close: that reset
+    error is delivered to the task's future, not to shutdown. The replacement
+    isolate succeeds, but its own cleanup also fails at the final reset — that
+    one surfaces from kill() as an ExceptionGroup. The two failures must not be
+    conflated: the task future carries the retry error while kill() reports only
+    the final cleanup error.
+    """
+    manager = DirectoriesManager(tmp_path)
+    original_get = manager._get
+    execution_error = InfrastructureError('worker lost during execution')
+    retry_error = OSError('retry cleanup failed')
+    final_error = ValueError('final cleanup failed')
+    acquisitions = []
+
+    def create_isolate(state, **options):
+        isolate = original_get(state, **options)
+        acquisitions.append(isolate)
+        run, close = isolate._run, isolate.kill
+        first = len(acquisitions) == 1
+
+        def execute(command, **run_options):
+            if first:
+                raise execution_error
+            return run(command, **run_options)
+
+        def close_isolate():
+            close()
+            if first:
+                raise retry_error
+            raise final_error
+
+        monkeypatch.setattr(isolate, '_run', execute)
+        monkeypatch.setattr(isolate, 'kill', close_isolate)
+        return isolate
+
+    monkeypatch.setattr(manager, '_get', create_isolate)
+    command = shell_join([Path(sys.executable).as_posix(), '-c', "print('next')"])
+    pool = manager.pool(size=1, reuse=True, infrastructure_retries=1)
+    try:
+        failed = pool.run(command)
+        following = pool.run(command)
+        with pytest.raises(ExceptionGroup if sys.version_info >= (3, 11) else ValueError) as caught:
+            pool.kill()
+
+        assert failed.done.is_set()
+        assert failed.exception is retry_error
+        assert retry_error.__context__ is execution_error
+        assert failed.results == []
+        assert following.done.is_set()
+        assert following.exception is None
+        assert [result.stdout for result in following.results] == ['next\n']
+        assert len(acquisitions) == 2
+        if sys.version_info >= (3, 11):
+            assert caught.value.exceptions == (final_error,)
+        else:
+            assert caught.value is final_error
+    finally:
+        if not pool.killed:
+            pool.kill()
+
+
+@pytest.mark.parametrize('wins', [True, False])
+def test_pool_worker_reset_base_exception_does_not_hang_shutdown(monkeypatch, tmp_path, wins):
+    """A non-Exception cleanup failure must not wedge shutdown.
+
+    reset() only catches Exception, so a KeyboardInterrupt raised while closing
+    an isolate escapes the worker's cleanup bookkeeping instead of joining the
+    ExceptionGroup. work()'s finally still sets the finished event, so kill()
+    completes rather than hanging on a join, and the group carries only the
+    Exception-typed cleanup failure from the other worker.
+    """
+    gate = Barrier(3, timeout=10)
+    original_run = DirectoriesIsolate._run
+
+    def execute(isolate, command, **options):
+        gate.wait()
+        return original_run(isolate, command, **options)
+
+    monkeypatch.setattr(DirectoriesIsolate, '_run', execute)
+    pool = DirectoriesManager(tmp_path).pool(size=2, reuse=True, original_exit_exception_wins=wins)
+    command = shell_join([Path(sys.executable).as_posix(), '-c', "print('ok')"])
+    exception_error = OSError('cleanup failed')
+    base_error = KeyboardInterrupt('cleanup interrupted')
+    try:
+        futures = [pool.run(command) for _ in pool.threads]
+        gate.wait()
+        isolates = [creator.isolate for creator in pool.creators]
+        for isolate, error in zip(isolates, (exception_error, base_error)):
+            close = isolate.kill
+
+            def close_isolate(original=close, failure=error):
+                original()
+                if failure is not None:
+                    raise failure
+
+            monkeypatch.setattr(isolate, 'kill', close_isolate)
+
+        with pytest.raises(ExceptionGroup if sys.version_info >= (3, 11) else OSError) as caught:
+            pool.kill()
+
+        if sys.version_info >= (3, 11):
+            assert caught.value.exceptions == (exception_error,)
+        else:
+            assert caught.value is exception_error
+        for future in futures:
+            assert future.done.is_set()
+            assert future.exception is None
+        assert all(not thread.is_alive() for thread in pool.threads)
+    finally:
+        if not pool.killed:
+            pool.kill()
+
+
+@pytest.mark.parametrize('policy', [True, False])
+@pytest.mark.parametrize('wins', [True, False])
+def test_pool_run_many_exception_policy_independent_of_wins(monkeypatch, tmp_path, wins, policy):
+    """run_many's per-task exception policy is decided by Future.wait, not by wins.
+
+    wins only shapes what escapes __exit__ and never reaches the run_many loop, so
+    a failing task surfaces identically for both wins values: policy=True re-raises
+    the worker error, policy=False suppresses it (the failed task yields no
+    results). Catching the error inside the body keeps the context exit normal, so
+    any wins leaking into run_many here would be a regression.
+    """
+    worker_error = OSError('worker failed')
+
+    def execute(*_args, **_kwargs):
+        raise worker_error
+
+    monkeypatch.setattr(LocalIsolate, '_run', execute)
+    pool = LocalManager(tmp_path, None).pool(size=1, reuse=True, original_exit_exception_wins=wins)
+    command = shell_join([Path(sys.executable).as_posix(), '-c', 'pass'])
+    with pool:
+        if policy:
+            with pytest.raises(OSError, match='worker failed') as caught:
+                list(pool.run_many([command], exception=True))
+            assert caught.value is worker_error
+        else:
+            assert list(pool.run_many([command], exception=False)) == [[]]
+
+
+@pytest.mark.parametrize('wins', [True, False])
+def test_pool_context_body_error_during_infrastructure_retry(monkeypatch, tmp_path, wins):  # noqa: PLR0915
+    """A retried task survives fast shutdown while wins shapes the body escape.
+
+    The first attempt loses its isolate and is retried; the attempt is gated so
+    the body can raise while the worker is still on the task. kill(fast=True)
+    cancels the queued neighbour (which is what makes wins relevant) but waits
+    for the inline task, so the retry completes and its success stays on the task
+    future — a channel separate from the wins-shaped context escape.
+    """
+    manager = DirectoriesManager(tmp_path)
+    original_get = manager._get
+    started, release = Event(), Event()
+    acquisitions = []
+    loss = InfrastructureError('worker lost during execution')
+    command = shell_join([Path(sys.executable).as_posix(), '-c', "print('ok')"])
+
+    def create_isolate(state, **options):
+        isolate = original_get(state, **options)
+        acquisitions.append(isolate)
+        run = isolate._run
+        first = len(acquisitions) == 1
+
+        def execute(_command, **_run_options):
+            if first:
+                started.set()
+                assert release.wait(10)
+                raise loss
+            return run(_command, **_run_options)
+
+        monkeypatch.setattr(isolate, '_run', execute)
+        return isolate
+
+    monkeypatch.setattr(manager, '_get', create_isolate)
+    pool = manager.pool(size=1, reuse=True, infrastructure_retries=1, original_exit_exception_wins=wins)
+    original_get_nowait = pool.queue.get_nowait
+
+    def take_and_release():
+        future = original_get_nowait()
+        release.set()
+        return future
+
+    monkeypatch.setattr(pool.queue, 'get_nowait', take_and_release)
+    failure = RuntimeError('pool context body failed')
+    fast_exit_message = 'The isolate pool exited quickly because an exception was raised inside its context; queued tasks were cancelled.'
+    expectation = pytest.raises(RuntimeError if wins else FastExitError)
+    try:
+        with expectation as caught, pool:
+            retried = pool.run(command)
+            assert started.wait(10)
+            neighbour = pool.run(command)
+            raise failure
+
+        # The inline retried task finished successfully despite the fast shutdown.
+        assert retried.done.is_set()
+        assert retried.exception is None
+        assert [result.stdout for result in retried.results] == ['ok\n']
+        # The queued neighbour was cancelled, producing the FastExitError indicator.
+        assert neighbour.done.is_set()
+        assert isinstance(neighbour.exception, FastExitError)
+        assert len(acquisitions) == 2
+        if wins:
+            assert caught.value is failure
+            assert isinstance(caught.value.__cause__, FastExitError)
+            assert str(caught.value.__cause__) == fast_exit_message
+        else:
+            assert caught.value.__cause__ is failure
+            assert str(caught.value) == fast_exit_message
+    finally:
+        release.set()
+        if not pool.killed:
+            pool.kill()
+
+
+@pytest.mark.parametrize('wins', [True, False])
+@pytest.mark.parametrize('reuse', [True, False])
+def test_pool_context_body_error_after_exhausted_infrastructure_retries(monkeypatch, tmp_path, wins, reuse):
+    """An exhausted retry budget leaves the last InfrastructureError on the task.
+
+    Every attempt loses its isolate, so the budget is spent and the task future
+    carries the final InfrastructureError. That task-level error is a separate
+    channel from the context escape: fast shutdown cancels the queued neighbour
+    (the FastExitError indicator wins shapes), but it never overwrites the
+    exhausted task's own error.
+    """
+    manager = DirectoriesManager(tmp_path)
+    original_get = manager._get
+    started, release = Event(), Event()
+    attempts = []
+    loss = InfrastructureError('worker lost during execution')
+    command = shell_join([Path(sys.executable).as_posix(), '-c', "print('ok')"])
+
+    def create_isolate(state, **options):
+        isolate = original_get(state, **options)
+
+        def execute(_command, **_run_options):
+            attempts.append(None)
+            if len(attempts) == 1:
+                started.set()
+                assert release.wait(10)
+            raise loss
+
+        monkeypatch.setattr(isolate, '_run', execute)
+        return isolate
+
+    monkeypatch.setattr(manager, '_get', create_isolate)
+    pool = manager.pool(size=1, reuse=reuse, infrastructure_retries=1, original_exit_exception_wins=wins)
+    original_get_nowait = pool.queue.get_nowait
+
+    def take_and_release():
+        future = original_get_nowait()
+        release.set()
+        return future
+
+    monkeypatch.setattr(pool.queue, 'get_nowait', take_and_release)
+    failure = RuntimeError('pool context body failed')
+    fast_exit_message = 'The isolate pool exited quickly because an exception was raised inside its context; queued tasks were cancelled.'
+    expectation = pytest.raises(RuntimeError if wins else FastExitError)
+    try:
+        with expectation as caught, pool:
+            exhausted = pool.run(command)
+            assert started.wait(10)
+            neighbour = pool.run(command)
+            raise failure
+
+        # The budget (infrastructure_retries + 1 attempts) was spent on the task.
+        assert len(attempts) == 2
+        assert exhausted.done.is_set()
+        assert exhausted.exception is loss
+        assert neighbour.done.is_set()
+        assert isinstance(neighbour.exception, FastExitError)
+        if wins:
+            assert caught.value is failure
+            assert isinstance(caught.value.__cause__, FastExitError)
+        else:
+            assert caught.value.__cause__ is failure
+            assert str(caught.value) == fast_exit_message
+    finally:
+        release.set()
+        if not pool.killed:
+            pool.kill()
+
+
+@pytest.mark.parametrize('wins', [True, False])
+def test_pool_context_body_error_with_reset_failure_during_retry(monkeypatch, tmp_path, wins):  # noqa: PLR0915
+    """A reset failure during retry reaches the task, not the shutdown channel.
+
+    The first attempt loses its isolate and its cleanup also fails, so reset()
+    returns that failure and the task future carries it instead of the original
+    InfrastructureError. This stays on the task channel while wins shapes the
+    body escape; the queued neighbour is still cancelled by the fast shutdown.
+    """
+    manager = DirectoriesManager(tmp_path)
+    original_get = manager._get
+    started, release = Event(), Event()
+    acquisitions = []
+    loss = InfrastructureError('worker lost during execution')
+    reset_error = OSError('retry cleanup failed')
+    command = shell_join([Path(sys.executable).as_posix(), '-c', "print('ok')"])
+
+    def create_isolate(state, **options):
+        isolate = original_get(state, **options)
+        acquisitions.append(isolate)
+        close = isolate.kill
+        first = len(acquisitions) == 1
+
+        def execute(_command, **_run_options):
+            if first:
+                started.set()
+                assert release.wait(10)
+            raise loss
+
+        def close_isolate():
+            close()
+            if first:
+                raise reset_error
+
+        monkeypatch.setattr(isolate, '_run', execute)
+        monkeypatch.setattr(isolate, 'kill', close_isolate)
+        return isolate
+
+    monkeypatch.setattr(manager, '_get', create_isolate)
+    pool = manager.pool(size=1, reuse=True, infrastructure_retries=1, original_exit_exception_wins=wins)
+    original_get_nowait = pool.queue.get_nowait
+
+    def take_and_release():
+        future = original_get_nowait()
+        release.set()
+        return future
+
+    monkeypatch.setattr(pool.queue, 'get_nowait', take_and_release)
+    failure = RuntimeError('pool context body failed')
+    fast_exit_message = 'The isolate pool exited quickly because an exception was raised inside its context; queued tasks were cancelled.'
+    expectation = pytest.raises(RuntimeError if wins else FastExitError)
+    try:
+        with expectation as caught, pool:
+            retried = pool.run(command)
+            assert started.wait(10)
+            neighbour = pool.run(command)
+            raise failure
+
+        # The reset failure (not the original loss) is what the task carries.
+        assert retried.done.is_set()
+        assert retried.exception is reset_error
+        assert reset_error.__context__ is loss
+        assert retried.results == []
+        assert neighbour.done.is_set()
+        assert isinstance(neighbour.exception, FastExitError)
+        if wins:
+            assert caught.value is failure
+            assert isinstance(caught.value.__cause__, FastExitError)
+        else:
+            assert caught.value.__cause__ is failure
+            assert str(caught.value) == fast_exit_message
+    finally:
+        release.set()
+        if not pool.killed:
+            pool.kill()
+
+
+@pytest.mark.parametrize('wins', [True, False])
+def test_pool_context_exits_fast_over_queued_run_many_job(monkeypatch, tmp_path, wins):  # noqa: PLR0915
+    """A run_many job still queued is cancelled by fast shutdown; wins shapes the escape.
+
+    The worker is held by a blocking task, so run_many's first job stays queued
+    while a consumer thread keeps run_many suspended on it. Once the job is
+    submitted the body raises; kill(fast=True) cancels that queued job and the
+    generator never reaches its second job. The consumer surfaces the
+    FastExitError through its own policy, independent of wins, which only shapes
+    the body escape.
+    """
+    started, release, submitted = Event(), Event(), Event()
+    python = Path(sys.executable).as_posix()
+    blocking = shell_join([python, '-c', "print('blocking')"])
+    first = shell_join([python, '-c', "print('first')"])
+    second = shell_join([python, '-c', "print('second')"])
+    original_run = DirectoriesIsolate._run
+
+    def execute(isolate, command, **options):
+        if command == blocking:
+            started.set()
+            assert release.wait(10)
+        return original_run(isolate, command, **options)
+
+    monkeypatch.setattr(DirectoriesIsolate, '_run', execute)
+    pool = DirectoriesManager(tmp_path).pool(size=1, reuse=True, original_exit_exception_wins=wins)
+    original_get_nowait = pool.queue.get_nowait
+
+    def take_and_release():
+        future = original_get_nowait()
+        release.set()
+        return future
+
+    monkeypatch.setattr(pool.queue, 'get_nowait', take_and_release)
+    original_pool_run = pool.run
+
+    def run_and_signal(series):
+        future = original_pool_run(series)
+        if series == first:
+            submitted.set()
+        return future
+
+    monkeypatch.setattr(pool, 'run', run_and_signal)
+    consumer_errors = []
+    failure = RuntimeError('pool context body failed')
+    fast_exit_message = 'The isolate pool exited quickly because an exception was raised inside its context; queued tasks were cancelled.'
+    expectation = pytest.raises(RuntimeError if wins else FastExitError)
+    try:
+        with expectation as caught, ThreadPoolExecutor(max_workers=1) as executor, pool:
+            blocking_future = pool.run(blocking)
+            assert started.wait(10)
+            batches = pool.run_many([first, second])
+
+            def consume():
+                try:
+                    for _results in batches:
+                        pass
+                except BaseException as error:  # noqa: BLE001
+                    consumer_errors.append(error)
+
+            consuming = executor.submit(consume)
+            assert submitted.wait(10)
+            raise failure
+
+        consuming.result(timeout=10)
+        # The queued run_many job was cancelled; the second job was never submitted.
+        assert len(consumer_errors) == 1
+        assert isinstance(consumer_errors[0], FastExitError)
+        assert blocking_future.done.is_set()
+        assert blocking_future.exception is None
+        if wins:
+            assert caught.value is failure
+            assert isinstance(caught.value.__cause__, FastExitError)
+            assert str(caught.value.__cause__) == fast_exit_message
+        else:
+            assert caught.value.__cause__ is failure
+            assert str(caught.value) == fast_exit_message
+    finally:
+        release.set()
+        if not pool.killed:
+            pool.kill()
+
+
+@pytest.mark.parametrize('policy', [True, False])
+@pytest.mark.parametrize('wins', [True, False])
+def test_pool_run_many_suspended_generator_fast_exit_wins_policy(monkeypatch, tmp_path, wins, policy):  # noqa: PLR0915
+    """A suspended run_many generator keeps its policy through fast shutdown.
+
+    The consumer is blocked waiting on the first job when the body raises, so the
+    job is still queued. Fast shutdown cancels it; the consumer's own ``exception``
+    policy then decides what it sees — the error (policy=True) or a suppressed
+    empty result (policy=False) — and wins never enters that decision, it only
+    shapes the body escape.
+    """
+    started, release, submitted = Event(), Event(), Event()
+    python = Path(sys.executable).as_posix()
+    blocking = shell_join([python, '-c', "print('blocking')"])
+    first = shell_join([python, '-c', "print('first')"])
+    second = shell_join([python, '-c', "print('second')"])
+    original_run = DirectoriesIsolate._run
+
+    def execute(isolate, command, **options):
+        if command == blocking:
+            started.set()
+            assert release.wait(10)
+        return original_run(isolate, command, **options)
+
+    monkeypatch.setattr(DirectoriesIsolate, '_run', execute)
+    pool = DirectoriesManager(tmp_path).pool(size=1, reuse=True, original_exit_exception_wins=wins)
+    original_get_nowait = pool.queue.get_nowait
+
+    def take_and_release():
+        future = original_get_nowait()
+        release.set()
+        return future
+
+    monkeypatch.setattr(pool.queue, 'get_nowait', take_and_release)
+    original_pool_run = pool.run
+
+    def run_and_signal(series):
+        future = original_pool_run(series)
+        if series == first:
+            submitted.set()
+        return future
+
+    monkeypatch.setattr(pool, 'run', run_and_signal)
+    consumer_output = []
+    failure = RuntimeError('pool context body failed')
+    expectation = pytest.raises(RuntimeError if wins else FastExitError)
+    try:
+        with expectation as caught, ThreadPoolExecutor(max_workers=1) as executor, pool:
+            blocking_future = pool.run(blocking)
+            assert started.wait(10)
+            batches = pool.run_many([first, second], exception=policy)
+
+            def consume():
+                # A single pull: after the cancelled job the generator stays
+                # suspended, so resuming it again would hit the killed pool.
+                consumer_output.append(next(batches))
+
+            consuming = executor.submit(consume)
+            assert submitted.wait(10)
+            raise failure
+
+        if policy:
+            with pytest.raises(FastExitError):
+                consuming.result(timeout=10)
+        else:
+            consuming.result(timeout=10)
+            assert consumer_output == [[]]
+        assert blocking_future.done.is_set()
+        assert blocking_future.exception is None
+        if wins:
+            assert caught.value is failure
+            assert isinstance(caught.value.__cause__, FastExitError)
+        else:
+            assert caught.value.__cause__ is failure
+    finally:
+        release.set()
+        if not pool.killed:
+            pool.kill()
+
+
+@pytest.mark.parametrize('wins', [True, False])
+def test_pool_kill_fast_defers_keyboard_interrupt_during_drain(monkeypatch, tmp_path, wins):
+    """A KeyboardInterrupt inside the fast drain restarts it and still cancels all.
+
+    kill(fast=True) drains the queue with get_nowait; raising a KeyboardInterrupt
+    partway through is caught and deferred, and the drain loop restarts, so every
+    queued future is still cancelled. The interrupt is reported only after cleanup
+    and joins finish, and wins shapes the body escape against it.
+    """
+    started, release = Event(), Event()
+    python = Path(sys.executable).as_posix()
+    blocking = shell_join([python, '-c', "print('blocking')"])
+    original_run = DirectoriesIsolate._run
+
+    def execute(isolate, command, **options):
+        if command == blocking:
+            started.set()
+            assert release.wait(10)
+        return original_run(isolate, command, **options)
+
+    monkeypatch.setattr(DirectoriesIsolate, '_run', execute)
+    pool = DirectoriesManager(tmp_path).pool(size=1, reuse=True, original_exit_exception_wins=wins)
+    interrupt = KeyboardInterrupt('interrupt during drain')
+    original_get_nowait = pool.queue.get_nowait
+    calls = []
+
+    def get_nowait_with_interrupt():
+        calls.append(None)
+        if len(calls) == 2:
+            release.set()
+            raise interrupt
+        return original_get_nowait()
+
+    monkeypatch.setattr(pool.queue, 'get_nowait', get_nowait_with_interrupt)
+    failure = RuntimeError('pool context body failed')
+    expectation = pytest.raises(RuntimeError if wins else KeyboardInterrupt)
+    try:
+        with expectation as caught, pool:
+            blocking_future = pool.run(blocking)
+            assert started.wait(10)
+            queued_futures = [pool.run(shell_join([python, '-c', f'print({n})'])) for n in range(2)]
+            raise failure
+
+        # The drain restarted after the interrupt, so both queued tasks were cancelled.
+        assert len(calls) >= 3
+        assert blocking_future.done.is_set()
+        assert blocking_future.exception is None
+        for future in queued_futures:
+            assert future.done.is_set()
+            assert isinstance(future.exception, FastExitError)
+        if wins:
+            assert caught.value is failure
+            assert caught.value.__cause__ is interrupt
+        else:
+            assert caught.value is interrupt
+            assert caught.value.__cause__ is failure
+        assert all(not thread.is_alive() for thread in pool.threads)
+    finally:
+        release.set()
+        if not pool.killed:
+            pool.kill()
+
+
+@pytest.mark.parametrize('wins', [True, False])
+def test_pool_context_class_mismatch_ignores_indicate_and_wins(monkeypatch, tmp_path, wins):
+    """A non-matching class gate takes the slow branch, ignoring indicate and wins.
+
+    exit_fast_if_exception=ValueError with a RuntimeError body does not match, so
+    __exit__ runs the slow kill(): it drains the queued task instead of cancelling
+    it and never reads indicate_fast_exit or original_exit_exception_wins. The body
+    exception escapes unchanged for both wins values.
+    """
+    started, release = Event(), Event()
+    python = Path(sys.executable).as_posix()
+    first = shell_join([python, '-c', "print('first')"])
+    second = shell_join([python, '-c', "print('second')"])
+    original_run = LocalIsolate._run
+
+    def execute(isolate, command, **options):
+        if command == first:
+            started.set()
+            assert release.wait(10)
+        return original_run(isolate, command, **options)
+
+    monkeypatch.setattr(LocalIsolate, '_run', execute)
+    pool = LocalManager(tmp_path, None).pool(
+        size=1,
+        reuse=True,
+        exit_fast_if_exception=ValueError,
+        indicate_fast_exit=RuntimeError,
+        original_exit_exception_wins=wins,
+    )
+    failure = RuntimeError('body failed')
+    expectation = pytest.raises(RuntimeError)
+    try:
+        with expectation as caught, pool:
+            first_future = pool.run(first)
+            assert started.wait(10)
+            second_future = pool.run(second)
+            release.set()
+            raise failure
+
+        assert caught.value is failure
+        assert caught.value.__cause__ is None
+        # The slow branch drained both tasks rather than cancelling the queued one.
+        assert first_future.exception is None
+        assert second_future.exception is None
+        assert [result.stdout for result in second_future.results] == ['second\n']
+    finally:
+        release.set()
+        if not pool.killed:
+            pool.kill()
+
+
+def test_pool_kill_does_not_defer_system_exit(monkeypatch, tmp_path):
+    """SystemExit escapes kill() at once, while KeyboardInterrupt is deferred.
+
+    kill() catches only KeyboardInterrupt and re-raises it after cleanup and
+    joins finish; any other BaseException propagates immediately, abandoning the
+    wait/join loop with the worker still running. This pins that asymmetry: the
+    worker is left alive rather than joined.
+    """
+    started, release = Event(), Event()
+    original_run = DirectoriesIsolate._run
+
+    def execute(isolate, command, **options):
+        started.set()
+        assert release.wait(10)
+        return original_run(isolate, command, **options)
+
+    monkeypatch.setattr(DirectoriesIsolate, '_run', execute)
+    pool = DirectoriesManager(tmp_path).pool(size=1, reuse=True)
+    system_exit = SystemExit('exit during shutdown')
+
+    def wait_with_system_exit():
+        raise system_exit
+
+    monkeypatch.setattr(pool.worker_finished[0], 'wait', wait_with_system_exit)
+    command = shell_join([Path(sys.executable).as_posix(), '-c', 'pass'])
+    try:
+        pool.run(command)
+        assert started.wait(10)
+        with pytest.raises(SystemExit) as caught:
+            pool.kill(fast=True)
+        assert caught.value is system_exit
+        # The join loop was abandoned with the worker still mid-flight.
+        assert pool.threads[0].is_alive()
+    finally:
+        release.set()
+        pool.threads[0].join(timeout=10)
+        if not pool.killed:
+            pool.kill()
+
+
+@pytest.mark.parametrize('entry', ['break', 'close'])
+@pytest.mark.parametrize('wins', [True, False])
+def test_pool_run_many_break_and_close_with_body_exception_wins(monkeypatch, tmp_path, wins, entry):
+    """Breaking run_many then raising leaves wins nothing to shape.
+
+    Both window tasks are already taken by workers, so the queue is empty when
+    the body raises: kill(fast=True) cancels nothing and no indicator exists, so
+    the body exception escapes unchanged for both wins values. The failing task's
+    error stays on its own future, unread by the consumer.
+    """
+    fail_error = OSError('worker failed')
+    original_run = LocalIsolate._run
+    calls = []
+
+    def execute(isolate, command, **options):
+        calls.append(command)
+        if 'fail' in command:
+            raise fail_error
+        return original_run(isolate, command, **options)
+
+    monkeypatch.setattr(LocalIsolate, '_run', execute)
+    pool = LocalManager(tmp_path, None).pool(size=2, reuse=True, original_exit_exception_wins=wins)
+    python = Path(sys.executable).as_posix()
+    good = shell_join([python, '-c', "print('good')"])
+    fail = shell_join([python, '-c', "print('fail')"])
+    body_error = RuntimeError('body failed')
+    expectation = pytest.raises(RuntimeError)
+    try:
+        with expectation as caught, pool:
+            batches = pool.run_many([good, fail])
+            if entry == 'break':
+                for results in batches:
+                    assert [result.stdout for result in results] == ['good\n']
+                    break
+            else:
+                next(batches)
+                batches.close()
+            raise body_error
+
+        assert caught.value is body_error
+        assert caught.value.__cause__ is None
+        # Both window tasks ran; the failing one's error never reached the escape.
+        assert len(calls) == 2
+    finally:
+        if not pool.killed:
+            pool.kill()
+
+
+@pytest.mark.parametrize('wins', [True, False])
+def test_pool_run_many_generator_fails_midway_wins(tmp_path, wins):
+    """A task generator that fails midway makes its error the body exception.
+
+    The generator yields one command and then raises; run_many submits that
+    command and surfaces the generator error on the next pull. Nothing is dropped
+    (the first task already finished), so there is no indicator and the generator
+    error escapes unchanged for both wins values.
+    """
+    pool = LocalManager(tmp_path, None).pool(size=1, reuse=True, original_exit_exception_wins=wins)
+    command = shell_join([Path(sys.executable).as_posix(), '-c', "print('ok')"])
+    generator_error = RuntimeError('job source failed')
+
+    def jobs():
+        yield command
+        raise generator_error
+
+    expectation = pytest.raises(RuntimeError)
+    with expectation as caught, pool:
+        for results in pool.run_many(jobs()):
+            assert [result.stdout for result in results] == ['ok\n']
+
+    assert caught.value is generator_error
+    assert caught.value.__cause__ is None
+
+
+@pytest.mark.parametrize('failing', [2, 3], ids=['two-isolates', 'all-isolates'])
+@pytest.mark.parametrize('wins', [True, False])
 @pytest.mark.parametrize(
     ('use_context', 'body_fails'),
     [(False, False), (True, False), (True, True)],
     ids=['direct-kill', 'context-exit', 'context-body-error'],
 )
-def test_pool_kill_attempts_all_cleanup_and_reports_errors(monkeypatch, tmp_path, use_context, body_fails):
-    """Report cleanup failures according to the Python version and preserve any body error.
+def test_pool_kill_attempts_all_cleanup_and_reports_errors(monkeypatch, tmp_path, failing, wins, use_context, body_fails):  # noqa: PLR0913, PLR0915
+    """Report every cleanup failure and shape the escape per original_exit_exception_wins.
 
     The barrier ensures that all three workers have created an isolate before
-    shutdown begins. Two isolates raise after removing their directories.
+    shutdown begins; ``failing`` of them then raise after removing their
+    directories. With original_exit_exception_wins (the default) a body error
+    propagates and the collected cleanup failures become its cause; otherwise the
+    cleanup failures propagate and the body error becomes their cause.
     """
     gate = Barrier(4, timeout=10)
     original_run = DirectoriesIsolate._run
@@ -360,9 +1738,13 @@ def test_pool_kill_attempts_all_cleanup_and_reports_errors(monkeypatch, tmp_path
         return original_run(isolate, command, **options)
 
     monkeypatch.setattr(DirectoriesIsolate, '_run', execute)
-    pool = DirectoriesManager(tmp_path).pool(size=3, reuse=True)
-    first_error = InfrastructureError('first cleanup failed')
-    second_error = OSError('second cleanup failed')
+    pool = DirectoriesManager(tmp_path).pool(size=3, reuse=True, original_exit_exception_wins=wins)
+    cleanup_errors = [
+        InfrastructureError('first cleanup failed'),
+        OSError('second cleanup failed'),
+        ValueError('third cleanup failed'),
+    ]
+    failing_errors = tuple(cleanup_errors[:failing])
     body_error = RuntimeError('pool context body failed') if body_fails else None
     command = shell_join([Path(sys.executable).as_posix(), '-c', "print('finished')"])
     closed = []
@@ -370,7 +1752,7 @@ def test_pool_kill_attempts_all_cleanup_and_reports_errors(monkeypatch, tmp_path
         futures = [pool.run(command) for _ in pool.threads]
         gate.wait()
         isolates = [creator.isolate for creator in pool.creators]
-        for isolate, error in zip(isolates, (first_error, second_error, None)):
+        for isolate, error in zip(isolates, (*failing_errors, *(None,) * (3 - failing))):
             close = isolate.kill
 
             def close_isolate(original=close, current=isolate, failure=error):
@@ -381,7 +1763,8 @@ def test_pool_kill_attempts_all_cleanup_and_reports_errors(monkeypatch, tmp_path
 
             monkeypatch.setattr(isolate, 'kill', close_isolate)
 
-        expectation = pytest.raises(ExceptionGroup if sys.version_info >= (3, 11) else InfrastructureError)
+        body_wins = body_fails and wins
+        expectation = pytest.raises(RuntimeError if body_wins else ExceptionGroup if sys.version_info >= (3, 11) else InfrastructureError)
         with expectation as caught, pool if use_context else nullcontext():
             if body_error is not None:
                 raise body_error
@@ -392,12 +1775,26 @@ def test_pool_kill_attempts_all_cleanup_and_reports_errors(monkeypatch, tmp_path
             gate.abort()
             pool.kill()
 
+    cleanup = caught.value.__cause__ if body_wins else caught.value
+    if body_wins:
+        assert caught.value is body_error
     if sys.version_info >= (3, 11):
-        assert caught.value.exceptions == (first_error, second_error)
-        assert re.fullmatch(match('Failed to clean up pool isolates.'), caught.value.message) is not None
+        assert cleanup.exceptions == failing_errors
+        assert re.fullmatch(match('Failed to clean up pool isolates.'), cleanup.message) is not None
     else:
-        assert caught.value is first_error
-    assert caught.value.__context__ is body_error
+        assert cleanup is cleanup_errors[0]
+
+    if body_fails:
+        if wins:
+            # body_error propagates; the cleanup failure is raised inside an except
+            # block, so it becomes both the cause and the implicit context.
+            assert caught.value.__cause__ is cleanup
+            assert caught.value.__context__ is cleanup
+        else:
+            assert caught.value.__cause__ is body_error
+            assert caught.value.__context__ is body_error
+    else:
+        assert caught.value.__context__ is None
 
     for isolate in isolates:
         assert closed.count(isolate) == 1
@@ -1736,8 +3133,13 @@ def test_pool_context_selects_fast_shutdown(monkeypatch, tmp_path, setting, exc_
             pool.kill()
 
 
-def test_pool_context_normal_exit_uses_slow_shutdown(monkeypatch, tmp_path):
-    """Drain queued work on a normal context exit instead of cancelling it."""
+@pytest.mark.parametrize('wins', [True, False])
+def test_pool_context_normal_exit_uses_slow_shutdown(monkeypatch, tmp_path, wins):
+    """Drain queued work on a normal context exit instead of cancelling it.
+
+    No exception leaves the body, so __exit__ takes the slow-shutdown branch and
+    never reads original_exit_exception_wins; the flag must stay inert here.
+    """
     started, release = Event(), Event()
     python = Path(sys.executable).as_posix()
     first = shell_join([python, '-c', "print('first')"])
@@ -1751,7 +3153,7 @@ def test_pool_context_normal_exit_uses_slow_shutdown(monkeypatch, tmp_path):
         return original_run(isolate, command, **options)
 
     monkeypatch.setattr(LocalIsolate, '_run', execute)
-    pool = LocalManager(tmp_path, None).pool(size=1, reuse=True)
+    pool = LocalManager(tmp_path, None).pool(size=1, reuse=True, original_exit_exception_wins=wins)
     try:
         with pool:
             first_future = pool.run(first)
@@ -1773,13 +3175,16 @@ def test_pool_context_normal_exit_uses_slow_shutdown(monkeypatch, tmp_path):
 
 @pytest.mark.parametrize('indicate', [True, False, RuntimeError, FastExitError])
 @pytest.mark.parametrize('exc_type', [RuntimeError, KeyboardInterrupt, SystemExit])
-def test_pool_context_indicates_fast_exit(monkeypatch, tmp_path, indicate, exc_type):
-    """Replace the body exception according to indicate_fast_exit.
+@pytest.mark.parametrize('wins', [True, False])
+def test_pool_context_indicates_fast_exit(monkeypatch, tmp_path, wins, indicate, exc_type):  # noqa: PLR0915
+    """Shape the escaping exception per indicate_fast_exit and original_exit_exception_wins.
 
-    The original exception must remain the cause of a replacement, while
-    indicate_fast_exit=False must re-raise the original object unchanged. A
-    blocked first command keeps the second command queued so the fast exit has
-    something to cancel.
+    With original_exit_exception_wins (the default) the body exception always
+    propagates and the fast-exit indicator becomes its cause; otherwise the
+    indicator propagates and the body exception becomes its cause. In both modes
+    indicate_fast_exit=False re-raises the body exception unchanged. A blocked
+    first command keeps the second command queued so the fast exit has something
+    to cancel.
     """
     started, release = Event(), Event()
     python = Path(sys.executable).as_posix()
@@ -1799,6 +3204,7 @@ def test_pool_context_indicates_fast_exit(monkeypatch, tmp_path, indicate, exc_t
         reuse=True,
         exit_fast_if_exception=True,
         indicate_fast_exit=indicate,
+        original_exit_exception_wins=wins,
     )
     original_get_nowait = pool.queue.get_nowait
 
@@ -1811,7 +3217,13 @@ def test_pool_context_indicates_fast_exit(monkeypatch, tmp_path, indicate, exc_t
 
     monkeypatch.setattr(pool.queue, 'get_nowait', drain_then_release)
     failure = exc_type('body failed')
-    expected_type = exc_type if indicate is False else FastExitError if indicate is True else indicate
+    fast_exit_message = 'The isolate pool exited quickly because an exception was raised inside its context; queued tasks were cancelled.'
+    # wins=True keeps the body exception primary; wins=False lets the indicator lead
+    # (unless indicate_fast_exit=False, which always re-raises the body exception).
+    if wins or indicate is False:
+        expected_type = exc_type
+    else:
+        expected_type = FastExitError if indicate is True else indicate
     expectation = pytest.raises(expected_type)
     try:
         with expectation as caught, pool:
@@ -1827,29 +3239,49 @@ def test_pool_context_indicates_fast_exit(monkeypatch, tmp_path, indicate, exc_t
         if indicate is False:
             assert caught.value is failure
             assert caught.value.__cause__ is None
-        else:
-            assert caught.value.__cause__ is failure
+        elif wins:
+            assert caught.value is failure
+            cause = caught.value.__cause__
+            assert isinstance(cause, FastExitError if indicate is True else indicate)
+            # The original exception escaped first, so it carries no implicit context.
+            assert caught.value.__context__ is None
+            assert caught.value.__suppress_context__ is True
             if indicate is True:
-                assert str(caught.value) == 'The isolate pool exited quickly because an exception was raised inside its context; queued tasks were cancelled.'
+                assert str(cause) == fast_exit_message
+        else:
+            # wins=False reproduces the pre-feature chain byte for byte: the
+            # indicator leads and the body exception is both its cause and context.
+            assert caught.value.__cause__ is failure
+            assert caught.value.__context__ is failure
+            assert caught.value.__suppress_context__ is True
+            if indicate is True:
+                assert str(caught.value) == fast_exit_message
     finally:
         release.set()
         if not pool.killed:
             pool.kill()
 
 
+@pytest.mark.parametrize('wins', [True, False])
 @pytest.mark.parametrize('indicate', [True, False, RuntimeError])
-def test_pool_context_does_not_indicate_without_dropped_tasks(tmp_path, indicate):
+def test_pool_context_does_not_indicate_without_dropped_tasks(tmp_path, wins, indicate):
     """Keep the original exception when fast shutdown did not drop any task.
 
     The command is completed before the body raises, so kill(fast=True) sees an
     empty queue and has nothing to indicate. The original body exception must
-    be propagated unchanged, regardless of indicate_fast_exit.
+    escape unchanged regardless of indicate_fast_exit or
+    original_exit_exception_wins: with no dropped task there is no indicator and
+    no cleanup failure for wins to weigh. The traceback check pins that the
+    exception escapes by passthrough rather than by a re-raise — a refactor that
+    re-raised it would keep identity, __cause__ and __context__ but add an
+    IsolatePool.__exit__ frame, which only the traceback reveals.
     """
     pool = LocalManager(tmp_path, None).pool(
         size=1,
         reuse=True,
         exit_fast_if_exception=True,
         indicate_fast_exit=indicate,
+        original_exit_exception_wins=wins,
     )
     command = shell_join([Path(sys.executable).as_posix(), '-c', 'pass'])
     failure = RuntimeError('body failed')
@@ -1861,6 +3293,12 @@ def test_pool_context_does_not_indicate_without_dropped_tasks(tmp_path, indicate
 
         assert caught.value is failure
         assert caught.value.__cause__ is None
+        frames = []
+        tb = caught.value.__traceback__
+        while tb is not None:
+            frames.append(tb.tb_frame.f_code.co_name)
+            tb = tb.tb_next
+        assert '__exit__' not in frames
         assert all(not thread.is_alive() for thread in pool.threads)
     finally:
         if not pool.killed:

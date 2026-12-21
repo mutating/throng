@@ -1466,3 +1466,88 @@ def test_pool_forwards_fast_exit_settings(tmp_path):
         assert explicit.indicate_fast_exit is RuntimeError
     finally:
         explicit.kill()
+
+
+def test_get_python_defaults_to_none():
+    """Report no supported Python path for a plugin that does not declare one.
+
+    The base implementation is the contract for managers written before
+    get_python() existed, so it must stay a plain method returning None.
+    The function is called unbound because Mock(spec=...) replaces the
+    attribute with a mock instead of delegating to the real method.
+    """
+    manager = Mock(spec=AbstractManager)
+    AbstractManager.__init__(manager, '.')
+
+    assert AbstractManager.get_python(manager) is None
+
+
+def test_get_python_is_not_abstract():
+    """Keep managers written before get_python() instantiable and callable.
+
+    Marking the method abstract would break every existing third-party plugin
+    at construction time, so the minimal subclass below implements only the
+    original abstract members and must remain fully usable.
+    """
+    class MinimalPluginManager(AbstractManager):
+        def _get(self, state, token=DefaultToken()):  # noqa: B008
+            raise NotImplementedError
+
+        def read(self):
+            return b''
+
+    assert 'get_python' not in AbstractManager.__abstractmethods__
+
+    manager = MinimalPluginManager('.')
+    assert manager.get_python() is None
+
+
+def test_get_python_subclass_override_wins():
+    """Let a plugin manager declare its own supported Python path.
+
+    The declared value must flow through the public API and stay stable
+    across repeated calls, so consumers see the plugin's declaration rather
+    than the None default.
+    """
+    class DeclaringPluginManager(AbstractManager):
+        def _get(self, state, token=DefaultToken()):  # noqa: B008
+            raise NotImplementedError
+
+        def read(self):
+            return b''
+
+        def get_python(self) -> str:
+            return '/opt/custom/python'
+
+    manager = DeclaringPluginManager('.')
+
+    assert manager.get_python() == '/opt/custom/python'
+    assert manager.get_python() == '/opt/custom/python'
+
+
+def test_get_python_does_not_touch_isolates_or_files(tmp_path, monkeypatch):
+    """Answer the declaration without reading state or creating isolates.
+
+    get_python() may be called before any isolate exists, so the test blocks
+    the isolate constructor, read() and the common filesystem entry points
+    and requires that none of them is touched while the path is reported.
+    """
+    manager = LocalManager(tmp_path, None)
+    create = Mock(side_effect=AssertionError('get_python must not create an isolate.'))
+    monkeypatch.setattr('throng.extensions.local.manager.LocalIsolate', create)
+    read = Mock(side_effect=AssertionError('get_python must not read the state.'))
+    monkeypatch.setattr(manager, 'read', read)
+    operations = {
+        name: Mock(side_effect=AssertionError(f'Unexpected filesystem access: {name}'))
+        for name in ('builtins.open', 'io.open', 'os.scandir', 'os.listdir')
+    }
+    with monkeypatch.context() as patcher:
+        for name, spy in operations.items():
+            patcher.setattr(name, spy)
+        assert manager.get_python() == sys.executable
+
+    create.assert_not_called()
+    read.assert_not_called()
+    for spy in operations.values():
+        spy.assert_not_called()
+    assert list(tmp_path.iterdir()) == []

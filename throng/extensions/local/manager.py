@@ -1,3 +1,4 @@
+import sys
 from pathlib import Path
 from threading import Lock
 from typing import List, Optional, Union
@@ -18,3 +19,6 @@ class LocalManager(AbstractManager):
 
     def read(self) -> bytes:
         return b''
+
+    def get_python(self) -> str:
+        return sys.executable

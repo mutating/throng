@@ -1,3 +1,4 @@
+import sys
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from threading import Event
@@ -355,3 +356,32 @@ def test_failed_preparation_releases_lock_before_cleanup(tmp_path, monkeypatch, 
     else:
         assert isinstance(caught.value.__cause__, NotSuccessfulRunError)
         assert caught.value.__cause__.result.success is False
+
+
+def test_get_python_returns_sys_executable(tmp_path):
+    """Declare the interpreter currently running the tests as the supported Python.
+
+    LocalManager executes isolates with the live system Python instead of a
+    copied environment, so the running interpreter is exactly the supported
+    path and get_python() must report it unchanged.
+    """
+    manager = LocalManager(tmp_path, None)
+
+    assert manager.get_python() == sys.executable
+
+
+def test_get_python_reads_sys_executable_at_call_time(tmp_path, monkeypatch):
+    """Resolve the interpreter on every call instead of caching it at import time.
+
+    The implementation reads sys.executable inside the method, so replacing
+    sys.executable must change the answer even for an already constructed
+    manager. A module-level ``from sys import executable`` would survive this
+    substitution and fail the test.
+    """
+    manager = LocalManager(tmp_path, None)
+
+    monkeypatch.setattr(sys, 'executable', '/first/python')
+    assert manager.get_python() == '/first/python'
+
+    monkeypatch.setattr(sys, 'executable', '/second/python')
+    assert manager.get_python() == '/second/python'

@@ -3,9 +3,10 @@ from pathlib import Path
 from shlex import join as shell_join
 
 import pytest
-from cantok import SimpleToken
+from cantok import DefaultToken, SimpleToken
 from full_match import match
 
+from throng.abstracts.abstract_manager import AbstractManager
 from throng.abstracts.pool.proxy_manager import ProxyManagerWithState
 from throng.extensions.directories.manager import DirectoriesManager
 from throng.extensions.local.manager import LocalManager
@@ -88,3 +89,34 @@ def test_proxy_get_hook_rejects_direct_use(tmp_path):
 
     with pytest.raises(NotImplementedError, match=match('Use get() to create an isolate through the proxy manager.')):
         proxy._get(b'saved')
+
+
+@pytest.mark.parametrize('wrapped', ['local', 'directories', 'custom'])
+def test_proxy_get_python_is_none_without_delegation(tmp_path, wrapped):
+    """Keep the proxy silent about the Python path even when the wrapped manager declares one.
+
+    The proxy is an internal pool wrapper rather than a user-facing plugin
+    manager, so get_python() must stay None instead of forwarding the
+    declaration. The wrapped manager is checked first to prove the proxy
+    neither changes nor consumes the original declaration.
+    """
+    if wrapped == 'custom':
+        class DeclaringManager(AbstractManager):
+            def _get(self, state, token=DefaultToken()):  # noqa: B008
+                raise NotImplementedError
+
+            def read(self):
+                return b''
+
+            def get_python(self) -> str:
+                return '/opt/custom/python'
+
+        manager = DeclaringManager(tmp_path, None)
+        expected = '/opt/custom/python'
+    else:
+        manager = LocalManager(tmp_path, None) if wrapped == 'local' else DirectoriesManager(tmp_path)
+        expected = sys.executable
+    proxy = ProxyManagerWithState(manager, b'saved')
+
+    assert manager.get_python() == expected
+    assert proxy.get_python() is None

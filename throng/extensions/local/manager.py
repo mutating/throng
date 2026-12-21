@@ -1,7 +1,7 @@
+import sys
 from pathlib import Path
 from threading import Lock
 from typing import List, Optional, Union
-from sys import executable
 
 from cantok import AbstractToken, DefaultToken
 
@@ -21,4 +21,4 @@ class LocalManager(AbstractManager):
         return b''
 
     def get_python(self) -> str:
-        return executable
+        return sys.executable

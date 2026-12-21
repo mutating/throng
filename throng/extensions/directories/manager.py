@@ -1,4 +1,4 @@
-from sys import executable
+import sys
 
 from cantok import AbstractToken, DefaultToken
 
@@ -15,4 +15,4 @@ class DirectoriesManager(AbstractManager):
         return read_directory(self.path, self.exclude)
 
     def get_python(self) -> str:
-        return executable
+        return sys.executable

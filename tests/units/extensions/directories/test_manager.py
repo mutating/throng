@@ -1,3 +1,4 @@
+import sys
 from contextlib import nullcontext
 from pathlib import Path
 from shutil import rmtree
@@ -317,3 +318,32 @@ def test_failed_preparation_immediately_destroys_allocated_directory(tmp_path, m
             assert caught.value.__cause__.result.success is False
     finally:
         events.cleanup.side_effect = None
+
+
+def test_get_python_returns_sys_executable(tmp_path):
+    """Declare the interpreter currently running the tests as the supported Python.
+
+    DirectoriesManager restores snapshots into temporary directories but still
+    executes them with the live system Python, so the running interpreter is
+    exactly the supported path and get_python() must report it unchanged.
+    """
+    manager = DirectoriesManager(tmp_path, None)
+
+    assert manager.get_python() == sys.executable
+
+
+def test_get_python_reads_sys_executable_at_call_time(tmp_path, monkeypatch):
+    """Resolve the interpreter on every call instead of caching it at import time.
+
+    The implementation reads sys.executable inside the method, so replacing
+    sys.executable must change the answer even for an already constructed
+    manager. A module-level ``from sys import executable`` would survive this
+    substitution and fail the test.
+    """
+    manager = DirectoriesManager(tmp_path, None)
+
+    monkeypatch.setattr(sys, 'executable', '/first/python')
+    assert manager.get_python() == '/first/python'
+
+    monkeypatch.setattr(sys, 'executable', '/second/python')
+    assert manager.get_python() == '/second/python'

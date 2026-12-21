@@ -1,3 +1,4 @@
+import sys
 from importlib import import_module
 from pathlib import Path
 from unittest.mock import Mock, call
@@ -204,3 +205,16 @@ def test_factory_creation_is_lazy(  # noqa: PLR0913
     for mock in operations.values():
         mock.assert_not_called()
     assert list(tmp_path.iterdir()) == []
+
+
+def test_factory_manager_declares_sys_executable(builtin_plugin_name):
+    """Expose the declared Python path through the plugin factory API.
+
+    Users reach managers through the registered plugin rather than the
+    constructor directly, so the declaration must survive the factory call
+    unchanged for both builtin plugins.
+    """
+    plugins = import_module('throng.extensions.plugins')
+    manager = getattr(plugins, builtin_plugin_name)()
+
+    assert manager.get_python() == sys.executable

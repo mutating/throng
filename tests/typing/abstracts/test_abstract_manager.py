@@ -2,13 +2,14 @@ import sys
 from contextlib import ExitStack
 from pathlib import Path
 from shlex import join as shell_join
-from typing import Type, Union
+from typing import Optional, Type, Union
 
 import pytest
 from cantok import AbstractToken, DefaultToken, SimpleToken
 from typing_extensions import assert_type
 
 from throng import AbstractManager
+from throng.extensions.directories.manager import DirectoriesManager
 from throng.extensions.local.manager import LocalManager
 
 
@@ -179,3 +180,71 @@ def test_manager_pool_fast_exit_argument_types(tmp_path: Path) -> None:
         fast_result = fast_pool.kill(fast=True)
         reveal_type(fast_result)  # R: builtins.bool
         assert fast_result is False
+
+
+@pytest.mark.mypy_testing
+def test_manager_get_python_optional_return_type(tmp_path: Path) -> None:
+    """Check that the base contract reports the Python path as optional.
+
+    A manager that does not override get_python() must be typed as returning
+    Optional[str] so that consumers handle the absent declaration. The
+    concrete LocalManager instance supplies the runtime value, while the
+    rejected call shows the diagnostic a str-only consumer would receive.
+    """
+    manager: AbstractManager = LocalManager(tmp_path, None)
+    reveal_type(manager.get_python())  # R: Union[builtins.str, None]
+    assert manager.get_python() == sys.executable
+
+    def requires_str(value: str) -> str:
+        return value
+
+    assert requires_str(manager.get_python()) == sys.executable  # E: [arg-type]
+
+
+@pytest.mark.mypy_testing
+def test_builtin_managers_get_python_str_return_type(tmp_path: Path) -> None:
+    """Check that both builtin plugins narrow the optional declaration to str.
+
+    The overrides promise a concrete interpreter path, so callers of
+    LocalManager and DirectoriesManager receive a plain str without optional
+    handling.
+    """
+    local = LocalManager(tmp_path, None)
+    directories = DirectoriesManager(tmp_path)
+    reveal_type(local.get_python())  # R: builtins.str
+    reveal_type(directories.get_python())  # R: builtins.str
+    assert local.get_python() == sys.executable
+    assert directories.get_python() == sys.executable
+
+
+@pytest.mark.mypy_testing
+def test_get_python_override_return_type_must_be_compatible(tmp_path: Path) -> None:
+    """Check that a plugin override keeps the declared optional return type.
+
+    The int override is rejected by mypy with an override diagnostic but still
+    executes at runtime, so the test asserts the runtime value. The
+    Optional[str] override is the accepted variant and must stay clean.
+    """
+    class InvalidPluginManager(AbstractManager):
+        def _get(self, state, token=DefaultToken()):  # noqa: B008
+            raise NotImplementedError
+
+        def read(self):
+            return b''
+
+        def get_python(self) -> int:  # E: [override]
+            return 1
+
+    class OptionalPluginManager(AbstractManager):
+        def _get(self, state, token=DefaultToken()):  # noqa: B008
+            raise NotImplementedError
+
+        def read(self):
+            return b''
+
+        def get_python(self) -> Optional[str]:
+            return None
+
+    invalid = InvalidPluginManager(tmp_path)
+    assert invalid.get_python() == 1
+    assert OptionalPluginManager(tmp_path).get_python() is None

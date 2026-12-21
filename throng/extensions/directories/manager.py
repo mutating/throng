@@ -1,3 +1,5 @@
+from sys import executable
+
 from cantok import AbstractToken, DefaultToken
 
 from throng import AbstractManager
@@ -11,3 +13,6 @@ class DirectoriesManager(AbstractManager):
 
     def read(self) -> bytes:
         return read_directory(self.path, self.exclude)
+
+    def get_python(self) -> str:
+        return executable

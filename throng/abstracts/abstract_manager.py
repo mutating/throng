@@ -153,3 +153,6 @@ class AbstractManager(ABC):
     @abstractmethod
     def read(self) -> bytes:
         ...  # pragma: no cover
+
+    def get_python(self) -> Optional[str]:
+        return None

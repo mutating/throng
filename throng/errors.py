@@ -68,3 +68,7 @@ class IsolatePoolKilledError(ThrongError):
 
 class FastExitError(ThrongError):
     ...  # pragma: no cover
+
+
+class ArtefactSizeLimitError(ThrongError):
+    ...  # pragma: no cover

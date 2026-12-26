@@ -334,6 +334,14 @@ print(manager.get_python())
 
 Plugin authors control this declaration by overriding `get_python()` in their manager.
 
+Isolates created by the manager repeat this declaration: `isolate.get_python()` returns the manager's answer, so code that holds an isolate instead of a manager can ask the same question:
+
+```python
+with manager.scope() as isolate:
+    print(isolate.get_python())
+    #> /usr/bin/python3.12
+```
+
 
 ## Isolate pools
 

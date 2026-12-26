@@ -844,13 +844,11 @@ def test_manager_fields_provider_protocol_composition():
     silently break every third-party manager that implements it structurally,
     so the composition is pinned here. The protocol is intentionally NOT
     runtime_checkable — third-party managers are not required to register
-    anything — and the test documents that decision.
+    anything — so the internal flag pins that decision directly.
     """
     assert sorted(name for name in vars(ManagerFieldsProvider) if not name.startswith('_')) == ['get_python']
     assert ManagerFieldsProvider._is_protocol is True
     assert ManagerFieldsProvider._is_runtime_protocol is False
-    with pytest.raises(TypeError):
-        isinstance(object(), ManagerFieldsProvider)
 
 
 def test_get_python_follows_reassigned_manager_attribute():

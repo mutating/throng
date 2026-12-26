@@ -286,6 +286,49 @@ def test_builtin_packages_execute_real_process_before_prepare_with_snapshot(
         assert not isolate.path.exists()
 
 
+@pytest.mark.skipif(os.name == 'nt', reason='Requires a POSIX executable pip shim')
+def test_prepare_and_packages_keep_declaration(tmp_path, monkeypatch, builtin_plugin_name):
+    """Keep the declaration intact through a real package install and prepare step.
+
+    manager.get() installs packages and runs prepare before returning the
+    isolate, so a declaration cached or disturbed during construction would
+    break here. The prepare command is itself built from the manager's declared
+    python — a circular check that the declaration is usable at the preparation
+    stage — and the isolate must still report it afterwards.
+    """
+    bin_path = tmp_path / 'bin'
+    bin_path.mkdir()
+    helper = bin_path / 'fake_pip.py'
+    helper.write_text(
+        'from pathlib import Path\n'
+        'import sys\n'
+        "assert sys.argv[1] == 'install'\n"
+        "with Path('installed').open('a') as marker:\n"
+        "    marker.write(sys.argv[2] + '\\n')\n",
+    )
+    fake_pip = bin_path / 'pip'
+    fake_pip.write_text(
+        '#!/bin/sh\n'
+        f'exec {shlex.quote(sys.executable)} {shlex.quote(str(helper))} "$@"\n',
+    )
+    fake_pip.chmod(0o755)
+    monkeypatch.setenv('PATH', str(bin_path))
+    assert which('pip') == str(fake_pip)
+
+    declared_python = throng(tmp_path)[builtin_plugin_name].get_python()
+    prepare = shlex.join([declared_python, '-c', "from pathlib import Path; Path('prepared').write_text('ok')"])
+    manager = throng(tmp_path, packages=['first'], prepare=[prepare])[builtin_plugin_name]
+    state = manager.read()
+
+    isolate = manager.get(state)
+    try:
+        assert (isolate.path / 'installed').read_text() == 'first\n'
+        assert (isolate.path / 'prepared').read_text() == 'ok'
+        assert isolate.get_python() == manager.get_python() == declared_python
+    finally:
+        isolate.kill()
+
+
 @pytest.mark.parametrize('failed_position', [0, 1])
 def test_failed_package_stops_builtin_setup_and_keeps_pip_diagnostics(
     tmp_path, monkeypatch, builtin_plugin_name, failed_position, request,

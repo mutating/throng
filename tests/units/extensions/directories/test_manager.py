@@ -1,6 +1,7 @@
 import sys
 from contextlib import nullcontext
 from pathlib import Path
+from shlex import join as shell_join
 from shutil import rmtree
 from unittest.mock import Mock, call
 
@@ -57,7 +58,7 @@ def test_get_delegates_snapshot_without_reading_source(
     )
 
     assert getattr(manager, operation)(state) is constructor.return_value
-    constructor.assert_called_once_with(state, expected_exclude)
+    constructor.assert_called_once_with(state, expected_exclude, manager=manager)
     if operation == 'get' and prepare:
         token = constructor.return_value.chain.call_args.kwargs['token']
         assert isinstance(token, DefaultToken)
@@ -225,15 +226,15 @@ def test_get_restores_state_before_preparation(tmp_path, monkeypatch, prepare, e
     monkeypatch.setattr('throng.extensions.directories.isolate.run', events.execute)
     monkeypatch.setattr(isolate, 'set_state', events.restore)
 
-    def create(state, exclusions):
-        DirectoriesIsolate.__init__(isolate, state, exclusions)
+    def create(state, exclusions, *, manager):
+        DirectoriesIsolate.__init__(isolate, state, exclusions, manager=manager)
         return isolate
 
     constructor = Mock(side_effect=create)
     monkeypatch.setattr('throng.extensions.directories.manager.DirectoriesIsolate', constructor)
     try:
         assert manager.get(b'snapshot') is isolate
-        constructor.assert_called_once_with(b'snapshot', exclude)
+        constructor.assert_called_once_with(b'snapshot', exclude, manager=manager)
 
         expected = [call.allocate(), call.restore(b'snapshot')]
         if prepare:
@@ -283,8 +284,8 @@ def test_failed_preparation_immediately_destroys_allocated_directory(tmp_path, m
     monkeypatch.setattr('throng.extensions.directories.isolate.run', events.execute)
     monkeypatch.setattr(isolate, 'set_state', events.restore)
 
-    def create(state, exclusions):
-        DirectoriesIsolate.__init__(isolate, state, exclusions)
+    def create(state, exclusions, *, manager):
+        DirectoriesIsolate.__init__(isolate, state, exclusions, manager=manager)
         return isolate
 
     constructor = Mock(side_effect=create)
@@ -298,7 +299,7 @@ def test_failed_preparation_immediately_destroys_allocated_directory(tmp_path, m
         ) as caught:
             manager.get(b'snapshot')
 
-        constructor.assert_called_once_with(b'snapshot', None)
+        constructor.assert_called_once_with(b'snapshot', None, manager=manager)
 
         commands = ['first', 'bad']
         token = events.execute.call_args.kwargs['token']
@@ -347,3 +348,38 @@ def test_get_python_reads_sys_executable_at_call_time(tmp_path, monkeypatch):
 
     monkeypatch.setattr(sys, 'executable', '/second/python')
     assert manager.get_python() == '/second/python'
+
+
+def test_isolate_reports_the_manager_python_declaration(tmp_path, monkeypatch):
+    """Expose the creating manager's declaration through the isolates it builds.
+
+    Isolates are wired to their manager as a Python provider, so an isolate
+    restored from a snapshot must answer get_python() with the manager's own
+    declaration instead of repeating, caching or redefining it. A sentinel
+    answer no builtin implementation could produce proves the isolate keeps
+    asking the manager, the scope phase repeats the question through the
+    documented scope() path (restoring the snapshot again), and the command
+    phase proves executing a command does not disturb the wiring.
+    """
+    manager = DirectoriesManager(tmp_path, None)
+
+    isolate = manager.get(manager.read())
+    try:
+        assert isolate.get_python() == sys.executable
+        assert isolate.manager is manager
+
+        declaration = ['/sentinel/python']
+        monkeypatch.setattr(manager, 'get_python', lambda: declaration[0])
+        assert isolate.get_python() == '/sentinel/python'
+
+        declaration[0] = '/another/python'
+        assert isolate.get_python() == '/another/python'
+
+        with manager.scope() as scoped:
+            assert scoped.get_python() == '/another/python'
+            assert scoped.manager is manager
+
+        assert isolate.run(shell_join([sys.executable, '-c', 'pass'])).success
+        assert isolate.get_python() == '/another/python'
+    finally:
+        isolate.kill()

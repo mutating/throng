@@ -7,7 +7,7 @@ from pathlib import Path
 from queue import Empty, Queue
 from shlex import join as shell_join
 from sqlite3 import connect
-from threading import Barrier, Event, current_thread, get_ident
+from threading import Barrier, Event, Lock, current_thread, get_ident
 from types import SimpleNamespace
 
 import pytest
@@ -15,8 +15,11 @@ from cantok import DefaultToken
 from full_match import match
 from locklib import LockTraceWrapper
 
+from throng.abstracts.abstract_manager import AbstractManager
 from throng.abstracts.pool import pool as pool_module
 from throng.abstracts.pool.future import Future
+from throng.abstracts.pool.proxy_manager import ProxyManagerWithState
+from throng.abstracts.results import SimpleRunResult
 from throng.errors import (
     CannotKillAgainError,
     FastExitError,
@@ -2229,7 +2232,7 @@ def test_pool_run_many_applies_exception_policy(tmp_path, size, as_series, faile
 
     class FailingManager(LocalManager):
         def _get(self, _state, **_options):
-            return FailingIsolate(self.lock, self.path)
+            return FailingIsolate(self.lock, self.path, manager=self)
 
     pool = FailingManager(tmp_path, None).pool(size=size, reuse=True)
     try:
@@ -3616,5 +3619,152 @@ def test_run_many_propagates_cancelled_future(monkeypatch, tmp_path, exception):
     finally:
         second_release.set()
         blocker_release.set()
+        if not pool.killed:
+            pool.kill()
+
+
+@pytest.mark.parametrize('plugin', ['local', 'directories'])
+@pytest.mark.parametrize('reuse', [False, True])
+def test_pool_runners_declare_the_manager_python_in_both_modes(tmp_path, plugin, reuse):
+    """Report the manager's declaration through the runner the pool hands out.
+
+    The runner protocol gained get_python(), and a pool worker receives its
+    runner from LazyCommandRunnerCreator: a stable isolate when reusing, a
+    fresh proxy otherwise. This pins that both runner kinds answer the creating
+    manager's declaration, so a pool never reports a different Python than the
+    manager itself. The runner is taken before any task is submitted — the
+    workers idle on the empty queue, so there is no race — and the pool is
+    killed afterwards to release the stable isolate.
+    """
+    manager = LocalManager(tmp_path, None) if plugin == 'local' else DirectoriesManager(tmp_path)
+    pool = manager.pool(size=1, reuse=reuse)
+    try:
+        creator = pool.creators[0]
+        runner = creator.get_runner()
+        assert runner.get_python() == manager.get_python() == sys.executable
+        assert runner.manager is manager
+        if reuse:
+            assert runner is creator.isolate
+        else:
+            assert isinstance(runner, ProxyManagerWithState)
+            assert creator.get_runner() is not runner
+    finally:
+        if not pool.killed:
+            pool.kill()
+
+
+@pytest.mark.parametrize('reuse', [False, True])
+def test_pool_runners_report_none_for_manager_without_declaration(tmp_path, reuse):
+    """Propagate a missing declaration as None through both runner kinds.
+
+    Both builtin managers override get_python(), so the base None is only
+    observable through a manager that stays silent. This pins that neither the
+    isolate runner (reuse=True) nor the proxy runner (reuse=False) invents a
+    placeholder path — a value that would be used to launch an interpreter.
+    """
+    class SilentManager(AbstractManager):
+        def __init__(self, path, exclude=None, prepare=None, packages=None):
+            super().__init__(path, exclude, prepare, packages)
+            self.lock = Lock()
+
+        def _get(self, state, token=DefaultToken()):  # noqa: B008, ARG002
+            return LocalIsolate(self.lock, self.path, manager=self)
+
+        def read(self):
+            return b''
+
+    manager = SilentManager(tmp_path, None)
+    assert manager.get_python() is None
+    pool = manager.pool(size=1, reuse=reuse)
+    try:
+        runner = pool.creators[0].get_runner()
+        assert runner.get_python() is None
+        assert runner.manager is manager
+    finally:
+        if not pool.killed:
+            pool.kill()
+
+
+def test_pool_runs_runner_without_python_declaration(tmp_path):
+    """Keep serving tasks to a runner that predates the get_python protocol member.
+
+    The runner protocol gained get_python(), but the pool must not require it:
+    a third-party runner written before the change physically lacks the method,
+    and serving it must still work. This pins that pool execution never calls
+    get_python() on the runner, so an old runner is not broken by the new
+    protocol member.
+    """
+    class LegacyRunner:
+        def __init__(self, state):
+            self.state = state
+
+        def run(self, command):
+            return SimpleRunResult(command != 'fail')
+
+        def chain(self, *commands):
+            return [SimpleRunResult(command != 'fail') for command in commands]
+
+        def kill(self):
+            pass
+
+    class LegacyManager(AbstractManager):
+        def _get(self, state, token=DefaultToken()):  # noqa: B008, ARG002
+            return LegacyRunner(state)
+
+        def read(self):
+            return b''
+
+    manager = LegacyManager(tmp_path, None)
+    pool = manager.pool(size=1, reuse=True)
+    try:
+        assert [result.success for result in pool.run('anything').wait()] == [True]
+        assert [result.success for batch in pool.run_many(['one', 'two']) for result in batch] == [True, True]
+    finally:
+        if not pool.killed:
+            pool.kill()
+
+
+def test_pool_runner_python_stable_across_infrastructure_retries(tmp_path, monkeypatch):
+    """Keep reporting the declaration after a failed runner is replaced.
+
+    When a runner fails with InfrastructureError the pool resets its creator
+    and asks for a fresh runner. This pins that the replacement still reports
+    the manager's declaration and that the destroyed original keeps answering
+    it — recreation must not lose the declaration. Only reuse=True is covered:
+    there the recreation destroys a stable isolate and builds a new one, which
+    is the meaningful case; reuse=False hands out a fresh proxy per call and is
+    already covered by the both-modes test.
+    """
+    manager = DirectoriesManager(tmp_path, None)
+    created = []
+    original_get = manager._get
+
+    def tracking_get(state, token=None):
+        isolate = original_get(state, token=token)
+        created.append(isolate)
+        return isolate
+
+    monkeypatch.setattr(manager, '_get', tracking_get)
+
+    run_calls = []
+
+    def flaky_run(self, command, token=None):  # noqa: ARG001
+        run_calls.append(command)
+        if len(run_calls) == 1:
+            raise InfrastructureError('first attempt fails')
+        return SimpleRunResult(True)
+
+    monkeypatch.setattr(DirectoriesIsolate, '_run', flaky_run)
+
+    pool = manager.pool(size=1, reuse=True, infrastructure_retries=1)
+    try:
+        future = pool.run(shell_join([Path(sys.executable).as_posix(), '-c', 'pass']))
+        assert [result.success for result in future.wait()] == [True]
+        assert len(created) == 2
+        assert created[0].used is True
+        assert created[0].get_python() == sys.executable
+        assert created[1] is pool.creators[0].isolate
+        assert created[1].get_python() == sys.executable
+    finally:
         if not pool.killed:
             pool.kill()

@@ -1,5 +1,5 @@
 from abc import ABC, abstractmethod
-from typing import List, Type, Union
+from typing import List, Optional, Protocol, Type, Union
 
 from cantok import AbstractToken, DefaultToken
 
@@ -13,7 +13,14 @@ from throng.abstracts.results import RunResultProtocol, SimpleRunResult
 from throng.errors import InterruptedChainError, NotSuccessfulRunError
 
 
+class ManagerFieldsProvider(Protocol):
+    def get_python(self) -> Optional[str]:
+        ...  # pragma: no cover
+
+
 class AbstractIsolate(ABC):
+    manager: ManagerFieldsProvider
+
     @property
     def meta(self) -> IsolateMeta:
         description = self.get_resources_description()
@@ -106,3 +113,6 @@ class AbstractIsolate(ABC):
                 )
 
         return results
+
+    def get_python(self) -> Optional[str]:
+        return self.manager.get_python()

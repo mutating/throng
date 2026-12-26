@@ -1,4 +1,4 @@
-from typing import List, Protocol, Type, Union
+from typing import List, Optional, Protocol, Type, Union
 
 from cantok import AbstractToken, DefaultToken
 
@@ -13,4 +13,7 @@ class CommandRunnerProtocol(Protocol):
         ...  # pragma: no cover
 
     def kill(self) -> None:
+        ...  # pragma: no cover
+
+    def get_python(self) -> Optional[str]:
         ...  # pragma: no cover

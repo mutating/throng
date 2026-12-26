@@ -9,7 +9,7 @@ from throng.extensions.directories.read import read_directory
 
 class DirectoriesManager(AbstractManager):
     def _get(self, state: bytes, token: AbstractToken = DefaultToken()) -> DirectoriesIsolate:  # noqa: B008, ARG002
-        return DirectoriesIsolate(state, self.exclude)
+        return DirectoriesIsolate(state, self.exclude, manager=self)
 
     def read(self) -> bytes:
         return read_directory(self.path, self.exclude)

@@ -15,7 +15,7 @@ class LocalManager(AbstractManager):
         super().__init__(path, exclude, prepare, packages)
 
     def _get(self, state: bytes, token: AbstractToken = DefaultToken()) -> LocalIsolate:  # noqa: B008, ARG002
-        return LocalIsolate(self.lock, self.path)
+        return LocalIsolate(self.lock, self.path, manager=self)
 
     def read(self) -> bytes:
         return b''

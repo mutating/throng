@@ -1,6 +1,7 @@
 import sys
 from pathlib import Path
 from shlex import join as shell_join
+from unittest.mock import Mock
 
 import pytest
 from cantok import DefaultToken, SimpleToken
@@ -91,14 +92,16 @@ def test_proxy_get_hook_rejects_direct_use(tmp_path):
         proxy._get(b'saved')
 
 
-@pytest.mark.parametrize('wrapped', ['local', 'directories', 'custom'])
-def test_proxy_get_python_is_none_without_delegation(tmp_path, wrapped):
-    """Keep the proxy silent about the Python path even when the wrapped manager declares one.
+@pytest.mark.parametrize('wrapped', ['local', 'directories', 'custom', 'silent'])
+def test_proxy_get_python_delegates_to_wrapped_manager(tmp_path, wrapped):
+    """Forward the wrapped manager's Python declaration without changing or consuming it.
 
-    The proxy is an internal pool wrapper rather than a user-facing plugin
-    manager, so get_python() must stay None instead of forwarding the
-    declaration. The wrapped manager is checked first to prove the proxy
-    neither changes nor consumes the original declaration.
+    The runner contract exposed by the pool includes get_python(), so a
+    non-reuse pool backed by this proxy must report the same declaration as
+    the wrapped manager instead of a silent None. A manager without the
+    declaration must stay None through the proxy instead of being filled with
+    a placeholder. The wrapped manager is checked before and after the proxy
+    call to prove the proxy neither changes nor consumes the declaration.
     """
     if wrapped == 'custom':
         class DeclaringManager(AbstractManager):
@@ -113,10 +116,88 @@ def test_proxy_get_python_is_none_without_delegation(tmp_path, wrapped):
 
         manager = DeclaringManager(tmp_path, None)
         expected = '/opt/custom/python'
+    elif wrapped == 'silent':
+        class SilentManager(AbstractManager):
+            def _get(self, state, token=DefaultToken()):  # noqa: B008
+                raise NotImplementedError
+
+            def read(self):
+                return b''
+
+        manager = SilentManager(tmp_path, None)
+        expected = None
     else:
         manager = LocalManager(tmp_path, None) if wrapped == 'local' else DirectoriesManager(tmp_path)
         expected = sys.executable
     proxy = ProxyManagerWithState(manager, b'saved')
 
     assert manager.get_python() == expected
-    assert proxy.get_python() is None
+    assert proxy.get_python() == expected
+    assert manager.get_python() == expected
+
+
+def test_proxy_get_python_follows_the_manager():
+    """Forward every call to the wrapped manager instead of caching the first answer.
+
+    All the other proxy cases answer a constant, so a proxy that cached the
+    declaration at construction or at the first call would pass them. A
+    manager with a mutable answer exposes the cache: the proxy must follow
+    the change, and every proxy query must reach the wrapped manager
+    exactly once.
+    """
+    class MutableManager(AbstractManager):
+        def _get(self, state, token=DefaultToken()):  # noqa: B008
+            raise NotImplementedError
+
+        def read(self):
+            return b''
+
+        def get_python(self):
+            self.declaration_calls += 1
+            return self.declaration
+
+    manager = MutableManager(Path(), None)
+    manager.declaration = '/first/python'
+    manager.declaration_calls = 0
+    proxy = ProxyManagerWithState(manager, b'saved')
+
+    assert proxy.get_python() == '/first/python'
+
+    manager.declaration = '/second/python'
+    assert proxy.get_python() == '/second/python'
+
+    assert manager.declaration_calls == 2
+
+
+def test_proxy_get_python_is_clean_passthrough(tmp_path, monkeypatch):
+    """Answer get_python() without touching the state or the manager's other channels.
+
+    The delegation is one forwarded call: it must not read the wrapped state,
+    create isolates, touch the filesystem, or consume the proxy's own state.
+    Every channel is blocked with an AssertionError so any reach for it fails
+    the test instead of silently answering, and the proxy's forbidden
+    creation hook must stay forbidden.
+    """
+    manager = LocalManager(tmp_path, None)
+    state = b'saved'
+    proxy = ProxyManagerWithState(manager, state)
+    read = Mock(side_effect=AssertionError('proxy delegation must not read the state.'))
+    create = Mock(side_effect=AssertionError('proxy delegation must not create isolates.'))
+    monkeypatch.setattr(manager, 'read', read)
+    monkeypatch.setattr(manager, '_get', create)
+    operations = {
+        name: Mock(side_effect=AssertionError(f'Unexpected filesystem access: {name}'))
+        for name in ('builtins.open', 'io.open', 'os.scandir', 'os.listdir')
+    }
+    with monkeypatch.context() as patcher:
+        for name, spy in operations.items():
+            patcher.setattr(name, spy)
+        assert proxy.get_python() == sys.executable
+        assert proxy.read() is state
+    read.assert_not_called()
+    create.assert_not_called()
+    for spy in operations.values():
+        spy.assert_not_called()
+
+    with pytest.raises(NotImplementedError, match=match('Use get() to create an isolate through the proxy manager.')):
+        proxy._get(b'x')

@@ -5,13 +5,14 @@ from cantok import AbstractToken, DefaultToken
 from locklib import ContextLockProtocol
 from suby import SubprocessResult, run
 
-from throng.abstracts.abstract_isolate import AbstractIsolate
+from throng.abstracts.abstract_isolate import AbstractIsolate, ManagerFieldsProvider
 from throng.abstracts.meta import Benchmarks, IsolateResourcesDescription
 from throng.errors import CannotInstallDependencyError, InterruptedInstallationError
 
 
 class LocalIsolate(AbstractIsolate):
-    def __init__(self, lock: ContextLockProtocol, path: Path = Path()) -> None:
+    def __init__(self, lock: ContextLockProtocol, path: Path = Path(), *, manager: ManagerFieldsProvider) -> None:
+        self.manager = manager
         self.lock = lock
         self.path = path
         self.id = uuid4().hex

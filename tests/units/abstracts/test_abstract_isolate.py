@@ -5,8 +5,9 @@ from unittest.mock import MagicMock, Mock, call
 
 import pytest
 from cantok import DefaultToken, SimpleToken
+from full_match import match
 
-from throng.abstracts.abstract_isolate import AbstractIsolate
+from throng.abstracts.abstract_isolate import AbstractIsolate, ManagerFieldsProvider
 from throng.abstracts.meta import (
     BenchmarkResult,
     Benchmarks,
@@ -650,3 +651,284 @@ def test_meta_does_not_mix_data_between_isolates():
     assert saved_first == expected_first
     assert saved_second == expected_second
     assert first.operations == second.operations == []
+
+
+@pytest.mark.parametrize('declared', ['/opt/python', None, 0, '', b'/usr/bin/python', object()])
+def test_get_python_delegates_to_manager_at_call_time(declared):
+    """Report the manager's current Python declaration without caching or altering it.
+
+    The isolate stores the manager and forwards each call, so replacing the
+    manager's answer between calls must change the isolate's answer and a
+    missing declaration must stay None instead of becoming a placeholder.
+    Answers are compared by identity because falsy declarations (0, '') must
+    survive the delegation untouched — an equality check would not prove
+    that. Repeated calls must reach the manager one-to-one and leave the
+    isolate's own state unchanged.
+    """
+    manager = Mock()
+    manager.get_python.return_value = declared
+
+    class PythonIsolate(AbstractIsolate):
+        def __init__(self, manager):
+            self.manager = manager
+
+        def get_id(self):
+            return 'python-isolate'
+
+        def get_benchmarks(self):
+            return Benchmarks(None, None)
+
+        def get_resources_description(self):
+            return IsolateResourcesDescription(True, None, True)
+
+        def kill(self, *_args, **_kwargs):
+            pass
+
+        _run = read = install = kill
+
+    isolate = PythonIsolate(manager)
+    state_before = vars(isolate).copy()
+
+    assert isolate.get_python() is declared
+    manager.get_python.assert_called_once_with()
+
+    manager.get_python.return_value = '/opt/another-python'
+    assert isolate.get_python() == '/opt/another-python'
+    assert isolate.get_python() == '/opt/another-python'
+    assert manager.mock_calls == [call.get_python()] * 3
+    assert vars(isolate) == state_before
+    assert isolate.get_id() == 'python-isolate'
+
+
+def test_legacy_isolate_without_manager_fails_loudly():
+    """An isolate that never assigned a manager must fail loudly on get_python().
+
+    Third-party isolates written before the wiring change never assign
+    ``self.manager`` — the attribute exists only as a class annotation. Such an
+    isolate must still construct (the no-preparation-constructor contract), but
+    ``get_python()`` has to raise ``AttributeError`` mentioning ``manager``
+    instead of silently answering ``None``. The neighbouring failures —
+    ``manager`` set to ``None`` or a provider without the method — raise about
+    ``get_python`` instead, so the test tells the two places apart. The base
+    class must also keep creating no instance state and expose no class-level
+    default that could mask a missing wiring.
+    """
+    methods = {name: Mock() for name in ('_run', 'read', 'kill', 'install')}
+    methods['get_benchmarks'] = Mock(return_value=Benchmarks(None, None))
+    methods['get_resources_description'] = Mock(return_value=IsolateResourcesDescription(shared=False, shared_with=None, internet=False))
+    methods['get_id'] = Mock(return_value='legacy-isolate')
+    isolate_type = type('LegacyIsolate', (AbstractIsolate,), methods)
+    isolate = isolate_type()
+
+    assert vars(isolate) == {}
+    assert hasattr(AbstractIsolate, 'manager') is False
+
+    with pytest.raises(AttributeError, match=match("'LegacyIsolate' object has no attribute 'manager'")):
+        isolate.get_python()
+
+    # The rest of the API keeps working and does not lazily create the attribute.
+    assert isolate.get_id() == 'legacy-isolate'
+    assert hasattr(isolate, 'manager') is False
+
+    isolate.manager = None
+    with pytest.raises(AttributeError, match=match("'NoneType' object has no attribute 'get_python'")):
+        isolate.get_python()
+
+    class ProviderWithoutMethod:
+        pass
+
+    isolate.manager = ProviderWithoutMethod()
+    with pytest.raises(AttributeError, match=match("'ProviderWithoutMethod' object has no attribute 'get_python'")):
+        isolate.get_python()
+
+
+@pytest.mark.parametrize('error_type', [RuntimeError, KeyboardInterrupt])
+@pytest.mark.parametrize('error_kind', ['instance', 'type'])
+def test_get_python_propagates_provider_error_by_identity_without_caching(error_type, error_kind):
+    """Forward a manager failure from get_python() unchanged and without memorizing it.
+
+    The delegation is a bare forward, so a raising manager must make the
+    isolate raise the very same exception — no wrapping, no ``or None``
+    fallback. KeyboardInterrupt also catches ``except Exception`` guards, and
+    a repaired provider must answer normally on the next call, proving the
+    failure was neither cached nor memorized.
+    """
+    provider = Mock()
+    failure = error_type('manager exploded') if error_kind == 'instance' else error_type
+    provider.get_python.side_effect = failure
+
+    class PythonIsolate(AbstractIsolate):
+        def __init__(self, manager):
+            self.manager = manager
+
+        def get_id(self):
+            return 'python-isolate'
+
+        def get_benchmarks(self):
+            return Benchmarks(None, None)
+
+        def get_resources_description(self):
+            return IsolateResourcesDescription(True, None, True)
+
+        def kill(self, *_args, **_kwargs):
+            pass
+
+        _run = read = install = kill
+
+    isolate = PythonIsolate(provider)
+
+    with pytest.raises(error_type) as caught:
+        isolate.get_python()
+    if error_kind == 'instance':
+        # The very same exception object must surface, not a copy or a wrapper.
+        assert caught.value is failure
+    # For the 'type' case pytest.raises(error_type) already proves the exact
+    # exception class crossed the delegation boundary unchanged.
+
+    provider.get_python.side_effect = None
+    provider.get_python.return_value = '/repaired/python'
+    assert isolate.get_python() == '/repaired/python'
+    assert provider.get_python.call_count == 2
+
+
+def test_get_python_touches_only_protocol_member():
+    """Answer get_python() without reading any other attribute of the manager.
+
+    ManagerFieldsProvider declares exactly one method, and the delegation must
+    stay that narrow: a provider that rejects every other attribute proves the
+    isolate does not peek at manager fields (path, lock, exclude, ...). A Mock
+    provider cannot show this because it happily answers any attribute, and
+    type checking is static only — this is the runtime proof.
+    """
+    class ExclusiveProvider:
+        def __init__(self):
+            self.peeked = []
+
+        def get_python(self):
+            return '/opt/python'
+
+        def __getattr__(self, name):
+            self.peeked.append(name)
+            raise AssertionError(f'The delegation must not read {name!r}.')
+
+    provider = ExclusiveProvider()
+
+    class PythonIsolate(AbstractIsolate):
+        def __init__(self, manager):
+            self.manager = manager
+
+        def get_id(self):
+            return 'python-isolate'
+
+        def get_benchmarks(self):
+            return Benchmarks(None, None)
+
+        def get_resources_description(self):
+            return IsolateResourcesDescription(True, None, True)
+
+        def kill(self, *_args, **_kwargs):
+            pass
+
+        _run = read = install = kill
+
+    isolate = PythonIsolate(provider)
+
+    assert isolate.get_python() == '/opt/python'
+    assert provider.peeked == []
+
+
+def test_manager_fields_provider_protocol_composition():
+    """Pin the exported protocol to exactly one deliberately non-runtime member.
+
+    ManagerFieldsProvider is a public extension point: adding a member would
+    silently break every third-party manager that implements it structurally,
+    so the composition is pinned here. The protocol is intentionally NOT
+    runtime_checkable — third-party managers are not required to register
+    anything — so the internal flag pins that decision directly.
+    """
+    assert sorted(name for name in vars(ManagerFieldsProvider) if not name.startswith('_')) == ['get_python']
+    assert ManagerFieldsProvider._is_protocol is True
+    assert ManagerFieldsProvider._is_runtime_protocol is False
+
+
+def test_get_python_follows_reassigned_manager_attribute():
+    """Resolve the manager attribute at every call instead of caching it.
+
+    The base class defines no __init__, so the only way an implementation can
+    'capture' a provider is by caching the bound method or value at
+    construction time. Reassigning the attribute must change the answer from
+    the next call on.
+    """
+    first = Mock()
+    first.get_python.return_value = '/first/python'
+    second = Mock()
+    second.get_python.return_value = '/second/python'
+
+    class PythonIsolate(AbstractIsolate):
+        def __init__(self, manager):
+            self.manager = manager
+
+        def get_id(self):
+            return 'python-isolate'
+
+        def get_benchmarks(self):
+            return Benchmarks(None, None)
+
+        def get_resources_description(self):
+            return IsolateResourcesDescription(True, None, True)
+
+        def kill(self, *_args, **_kwargs):
+            pass
+
+        _run = read = install = kill
+
+    isolate = PythonIsolate(first)
+    assert isolate.get_python() == '/first/python'
+
+    isolate.manager = second
+    assert isolate.get_python() == '/second/python'
+
+
+def test_isolates_answer_from_own_managers_independently():
+    """Keep two isolates on two managers from sharing any cached answer.
+
+    The manager is an instance attribute, but a future class-level cache or a
+    shared state would leak one isolate's declaration into another. Interleaved
+    calls with changing answers prove each isolate sees only its own manager,
+    one call per query.
+    """
+    first_manager = Mock()
+    first_manager.get_python.return_value = '/first/python'
+    second_manager = Mock()
+    second_manager.get_python.return_value = '/second/first'
+
+    class PythonIsolate(AbstractIsolate):
+        def __init__(self, manager):
+            self.manager = manager
+
+        def get_id(self):
+            return 'python-isolate'
+
+        def get_benchmarks(self):
+            return Benchmarks(None, None)
+
+        def get_resources_description(self):
+            return IsolateResourcesDescription(True, None, True)
+
+        def kill(self, *_args, **_kwargs):
+            pass
+
+        _run = read = install = kill
+
+    first = PythonIsolate(first_manager)
+    second = PythonIsolate(second_manager)
+
+    assert first.get_python() == '/first/python'
+    assert second.get_python() == '/second/first'
+
+    second_manager.get_python.return_value = '/second/second'
+    assert first.get_python() == '/first/python'
+    assert second.get_python() == '/second/second'
+
+    assert first_manager.mock_calls == [call.get_python()] * 2
+    assert second_manager.mock_calls == [call.get_python()] * 2

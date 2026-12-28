@@ -9,7 +9,7 @@ from uuid import uuid4
 from cantok import AbstractToken, DefaultToken
 from suby import SubprocessResult, run
 
-from throng.abstracts.abstract_isolate import AbstractIsolate
+from throng.abstracts.abstract_isolate import AbstractIsolate, ManagerFieldsProvider
 from throng.abstracts.meta import Benchmarks, IsolateResourcesDescription
 from throng.errors import CannotInstallDependencyError, InterruptedInstallationError
 from throng.extensions.directories.errors import DirectoryDoesNotExistError
@@ -17,7 +17,8 @@ from throng.extensions.directories.read import read_directory
 
 
 class DirectoriesIsolate(AbstractIsolate):
-    def __init__(self, state: bytes, exclude: Optional[List[str]]) -> None:
+    def __init__(self, state: bytes, exclude: Optional[List[str]], *, manager: ManagerFieldsProvider) -> None:
+        self.manager = manager
         self.lock = Lock()
         self.exclude = exclude
         self.used = False

@@ -1,3 +1,5 @@
+import inspect
+import sys
 import tarfile
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
@@ -26,7 +28,7 @@ from throng.extensions.directories.read import read_directory
 )
 @pytest.mark.parametrize('exclude', [None, [], ['cache/', '*.tmp', '!keep.tmp']])
 def test_constructor_restores_snapshot(files, exclude):
-    """Create a live temporary directory containing exactly the supplied files."""
+    """Create a live temporary directory containing exactly the supplied files, storing the manager as given."""
     expected_exclude = None if exclude is None else exclude.copy()
     buffer = BytesIO()
     with tarfile.open(fileobj=buffer, mode='w') as archive:
@@ -35,7 +37,8 @@ def test_constructor_restores_snapshot(files, exclude):
             member.size = len(data)
             archive.addfile(member, BytesIO(data))
 
-    isolate = DirectoriesIsolate(buffer.getvalue(), exclude)
+    provider = Mock()
+    isolate = DirectoriesIsolate(buffer.getvalue(), exclude, manager=provider)
     try:
         assert isinstance(isolate.path, Path)
         assert isolate.path == Path(isolate.directory.name)
@@ -43,6 +46,7 @@ def test_constructor_restores_snapshot(files, exclude):
         assert isolate.used is False
         assert not isolate.lock.locked()
         assert isolate.exclude == expected_exclude
+        assert isolate.manager is provider
         assert {
             path.relative_to(isolate.path).as_posix(): path.read_bytes()
             for path in isolate.path.rglob('*')
@@ -59,7 +63,7 @@ def test_meta_reports_shared_resources_without_measurements():
     buffer = BytesIO()
     with tarfile.open(fileobj=buffer, mode='w'):
         pass
-    isolate = DirectoriesIsolate(buffer.getvalue(), None)
+    isolate = DirectoriesIsolate(buffer.getvalue(), None, manager=Mock())
     try:
         assert isolate.meta == IsolateMeta(
             id=isolate.get_id(),
@@ -88,7 +92,7 @@ def test_constructor_accepts_supported_tar_formats(mode, module):
         member.size = 4
         archive.addfile(member, BytesIO(b'data'))
 
-    isolate = DirectoriesIsolate(buffer.getvalue(), None)
+    isolate = DirectoriesIsolate(buffer.getvalue(), None, manager=Mock())
     try:
         assert (isolate.path / 'file').read_bytes() == b'data'
     finally:
@@ -116,7 +120,7 @@ def test_constructor_cleans_directory_if_snapshot_is_invalid(monkeypatch, failur
     expected_error = type(failure) if isinstance(failure, BaseException) else tarfile.ReadError
     try:
         with pytest.raises(expected_error) as caught:
-            DirectoriesIsolate(failure if isinstance(failure, bytes) else b'state', None)
+            DirectoriesIsolate(failure if isinstance(failure, bytes) else b'state', None, manager=Mock())
         if isinstance(failure, BaseException):
             assert caught.value is failure
         assert caught.value.__traceback__ is not None
@@ -132,7 +136,7 @@ def test_constructor_cleans_directory_if_snapshot_is_invalid(monkeypatch, failur
 def test_set_state_updates_live_files(tmp_path, change):
     """Apply a new snapshot to the live directory without replacing its ID or changing the source."""
     (tmp_path / 'file').write_bytes(b'original')
-    isolate = DirectoriesIsolate(read_directory(tmp_path, None), None)
+    isolate = DirectoriesIsolate(read_directory(tmp_path, None), None, manager=Mock())
     original_id = isolate.get_id()
     name = {'add': 'new', 'replace': 'file', 'nested': 'nested/new'}[change]
     buffer = BytesIO()
@@ -155,7 +159,7 @@ def test_set_state_updates_live_files(tmp_path, change):
 def test_read_uses_own_directory_and_exclusions(tmp_path, monkeypatch, exclude):
     """Read the correct directory and exclusions without altering snapshot bytes or isolate ID."""
     expected_exclude = None if exclude is None else exclude.copy()
-    isolate = DirectoriesIsolate(read_directory(tmp_path, None), exclude)
+    isolate = DirectoriesIsolate(read_directory(tmp_path, None), exclude, manager=Mock())
     original_id = isolate.get_id()
     read = Mock(return_value=b'\x00\xffsnapshot')
     monkeypatch.setattr(
@@ -180,7 +184,7 @@ def test_read_captures_changes_for_an_independent_isolate(tmp_path, change):
     restore its creator's ID. Later filesystem changes and cleanup remain local.
     """
     (tmp_path / 'file').write_bytes(b'old')
-    first = DirectoriesIsolate(read_directory(tmp_path, None), None)
+    first = DirectoriesIsolate(read_directory(tmp_path, None), None, manager=Mock())
     original_id = first.get_id()
     try:
         if change == 'add':
@@ -201,7 +205,7 @@ def test_read_captures_changes_for_an_independent_isolate(tmp_path, change):
                 member.name: archive.extractfile(member).read()
                 for member in archive.getmembers()
             } == expected
-        second = DirectoriesIsolate(state, None)
+        second = DirectoriesIsolate(state, None, manager=Mock())
         try:
             assert first.get_id() == first.meta.id == original_id
             assert second.get_id() == second.meta.id
@@ -231,7 +235,7 @@ def test_read_excludes_existing_and_new_files(tmp_path, created_later):
     (tmp_path / 'keep').write_bytes(b'keep')
     if not created_later:
         (tmp_path / 'drop.tmp').write_bytes(b'drop')
-    isolate = DirectoriesIsolate(read_directory(tmp_path, None), ['*.tmp'])
+    isolate = DirectoriesIsolate(read_directory(tmp_path, None), ['*.tmp'], manager=Mock())
     try:
         if created_later:
             (isolate.path / 'drop.tmp').write_bytes(b'drop')
@@ -252,7 +256,7 @@ def test_read_excludes_existing_and_new_files(tmp_path, created_later):
 def test_invalid_state_releases_lock(tmp_path, state):
     """Release the lock and retain the live isolate ID after an invalid archive and a valid retry."""
     valid_state = read_directory(tmp_path, None)
-    isolate = DirectoriesIsolate(valid_state, None)
+    isolate = DirectoriesIsolate(valid_state, None, manager=Mock())
     original_id = isolate.get_id()
     try:
         with pytest.raises((tarfile.ReadError, EOFError)):
@@ -271,7 +275,7 @@ def test_invalid_state_releases_lock(tmp_path, state):
 @pytest.mark.parametrize('error_type', [OSError, PermissionError])
 def test_extraction_error_closes_archive(tmp_path, monkeypatch, error_type):
     """Close the archive and release the lock after extraction fails, preserving the live isolate ID."""
-    isolate = DirectoriesIsolate(read_directory(tmp_path, None), None)
+    isolate = DirectoriesIsolate(read_directory(tmp_path, None), None, manager=Mock())
     original_id = isolate.get_id()
     error = error_type('extraction failed')
     context = MagicMock()
@@ -309,7 +313,7 @@ def test_extraction_error_closes_archive(tmp_path, monkeypatch, error_type):
 @pytest.mark.parametrize('token_kind', ['default', 'active', 'cancelled'])
 def test_run_forwards_command_and_token(tmp_path, monkeypatch, command, token_kind):
     """Execute unchanged commands in the temporary directory with cancellation."""
-    isolate = DirectoriesIsolate(read_directory(tmp_path, None), None)
+    isolate = DirectoriesIsolate(read_directory(tmp_path, None), None, manager=Mock())
     run = Mock(return_value=SimpleRunResult(True))
     monkeypatch.setattr('throng.extensions.directories.isolate.run', run)
     token = SimpleToken(cancelled=token_kind == 'cancelled')
@@ -350,7 +354,7 @@ def test_run_forwards_command_and_token(tmp_path, monkeypatch, command, token_ki
 )
 def test_run_preserves_plugin_result(tmp_path, monkeypatch, outcome):
     """Preserve every plugin result field and the isolate ID for successful or failed commands."""
-    isolate = DirectoriesIsolate(read_directory(tmp_path, None), None)
+    isolate = DirectoriesIsolate(read_directory(tmp_path, None), None, manager=Mock())
     original_id = isolate.get_id()
     success, code, stdout, stderr, killed = outcome
     fields = {
@@ -378,7 +382,7 @@ def test_run_preserves_plugin_result(tmp_path, monkeypatch, outcome):
 @pytest.mark.parametrize('error_type', [RuntimeError, OSError, KeyboardInterrupt])
 def test_execution_error_allows_retry(tmp_path, monkeypatch, error_type):
     """Keep the directory usable and its ID unchanged after an executor exception and a retry."""
-    isolate = DirectoriesIsolate(read_directory(tmp_path, None), None)
+    isolate = DirectoriesIsolate(read_directory(tmp_path, None), None, manager=Mock())
     original_id = isolate.get_id()
     error = error_type('execution failed')
     expected = SimpleRunResult(True)
@@ -415,7 +419,7 @@ def test_install_preserves_package_order(
     stderr,
 ):
     """Install packages in order while retaining identity, even when run is replaced by a mock."""
-    isolate = DirectoriesIsolate(read_directory(tmp_path, None), None)
+    isolate = DirectoriesIsolate(read_directory(tmp_path, None), None, manager=Mock())
     original_id = isolate.get_id()
     run = Mock(return_value=SimpleRunResult(True, returncode, 'installed', stderr))
     monkeypatch.setattr(isolate, 'run', run)
@@ -444,7 +448,7 @@ def test_install_stops_at_unsuccessful_result(
     returncode,
 ):
     """Stop at the first failed package and retain the live isolate ID after installation raises."""
-    isolate = DirectoriesIsolate(read_directory(tmp_path, None), None)
+    isolate = DirectoriesIsolate(read_directory(tmp_path, None), None, manager=Mock())
     original_id = isolate.get_id()
     packages = ('one', 'two', 'three')
     run = Mock(
@@ -471,7 +475,7 @@ def test_install_stops_at_unsuccessful_result(
 @pytest.mark.parametrize('cancel_before_installation', [False, True])
 def test_install_stops_when_token_is_cancelled(tmp_path, monkeypatch, cancel_before_installation):
     """Stop before the first or next cancelled package without replacing the live isolate ID."""
-    isolate = DirectoriesIsolate(read_directory(tmp_path, None), None)
+    isolate = DirectoriesIsolate(read_directory(tmp_path, None), None, manager=Mock())
     original_id = isolate.get_id()
     token = SimpleToken(cancelled=cancel_before_installation)
     run = Mock(return_value=SimpleRunResult(True))
@@ -508,7 +512,7 @@ def test_install_preserves_execution_exception(
     error_type,
 ):
     """Keep installer exceptions and the isolate ID intact without executing later packages."""
-    isolate = DirectoriesIsolate(read_directory(tmp_path, None), None)
+    isolate = DirectoriesIsolate(read_directory(tmp_path, None), None, manager=Mock())
     original_id = isolate.get_id()
     error = error_type('installer failed')
     run = Mock(side_effect=[SimpleRunResult(True)] * position + [error])
@@ -531,9 +535,9 @@ def test_kill_removes_only_own_directory(tmp_path, tree, repetitions):
     """Safely repeat cleanup without deleting source files or another isolate."""
     (tmp_path / 'source').write_bytes(b'keep')
     state = read_directory(tmp_path, None)
-    first = DirectoriesIsolate(state, None)
+    first = DirectoriesIsolate(state, None, manager=Mock())
     try:
-        second = DirectoriesIsolate(state, None)
+        second = DirectoriesIsolate(state, None, manager=Mock())
         try:
             (first.path / 'source').unlink()
             if tree == 'populated':
@@ -587,7 +591,7 @@ def test_destroyed_isolate_rejects_work_before_external_calls(
         'one_package': ('one',),
         'several_packages': ('one', 'two'),
     }[argument_kind]
-    isolate = DirectoriesIsolate(state, None)
+    isolate = DirectoriesIsolate(state, None, manager=Mock())
     try:
         isolate.kill()
         assert not isolate.lock.locked()
@@ -618,7 +622,7 @@ def test_destroyed_isolate_rejects_work_before_external_calls(
 
 def test_cleanup_can_be_retried_after_failure(tmp_path, monkeypatch):
     """Report cleanup failure without retaining the lock or preventing a retry."""
-    isolate = DirectoriesIsolate(read_directory(tmp_path, None), None)
+    isolate = DirectoriesIsolate(read_directory(tmp_path, None), None, manager=Mock())
     cleanup = isolate.directory.cleanup
     error = OSError('cleanup failed')
     attempts = Mock(wraps=cleanup, side_effect=[error, DEFAULT])
@@ -652,7 +656,7 @@ def test_operations_hold_and_release_lock(tmp_path, monkeypatch, operation, fail
     Cleanup bypasses kill and releases leaked locks so a failed assertion cannot hang.
     """
     state = read_directory(tmp_path, None)
-    isolate = DirectoriesIsolate(state, None)
+    isolate = DirectoriesIsolate(state, None, manager=Mock())
     original_id = isolate.get_id()
     error = OSError('operation failed')
     lock = isolate.lock
@@ -718,12 +722,12 @@ def test_operations_hold_and_release_lock(tmp_path, monkeypatch, operation, fail
 def test_isolates_have_independent_locks(tmp_path, same_state):
     """Keep separate isolates independently lockable regardless of snapshot contents."""
     state = read_directory(tmp_path, None)
-    first = DirectoriesIsolate(state, None)
+    first = DirectoriesIsolate(state, None, manager=Mock())
     try:
         if not same_state:
             (tmp_path / 'new').write_bytes(b'different snapshot')
             state = read_directory(tmp_path, None)
-        second = DirectoriesIsolate(state, None)
+        second = DirectoriesIsolate(state, None, manager=Mock())
         try:
             assert first.lock is not second.lock
             assert not first.lock.locked()
@@ -750,7 +754,7 @@ def test_operations_and_kill_share_lock(tmp_path, monkeypatch, operation, kill_f
     Final cleanup bypasses tested methods and releases any leaked lock after workers stop.
     """
     state = read_directory(tmp_path, None)
-    isolate = DirectoriesIsolate(state, None)
+    isolate = DirectoriesIsolate(state, None, manager=Mock())
     lock, cleanup = isolate.lock, isolate.directory.cleanup
     entered, second_attempted, release = (Event() for _ in range(3))
     observed_lock = MagicMock()
@@ -822,3 +826,112 @@ def test_operations_and_kill_share_lock(tmp_path, monkeypatch, operation, kill_f
         isolate.directory.cleanup()
         if lock.locked():
             lock.release()
+
+
+def test_constructor_requires_keyword_only_manager(tmp_path, monkeypatch):
+    """Reject an isolate built without the manager keyword and refuse positional wiring.
+
+    The manager is the isolate's only source of the Python declaration, so it
+    must be mandatory and keyword-only. Argument binding fails before the
+    constructor body, so no temporary directory may be allocated; the
+    half-constructed instance's destructor prints an ignored AttributeError —
+    known noise of this failure mode, swallowed here instead of asserted.
+    Every existing test passes the keyword explicitly, so the signature
+    itself is pinned.
+    """
+    parameter = inspect.signature(DirectoriesIsolate.__init__).parameters['manager']
+    assert parameter.kind is inspect.Parameter.KEYWORD_ONLY
+    assert parameter.default is inspect.Parameter.empty
+
+    state = read_directory(tmp_path, None)
+    allocated = []
+    monkeypatch.setattr('throng.extensions.directories.isolate.TemporaryDirectory', lambda: allocated.append(True))
+    ignored = []
+    original_hook = sys.unraisablehook
+    sys.unraisablehook = ignored.append
+    try:
+        with pytest.raises(TypeError, match='missing 1 required keyword-only argument'):
+            DirectoriesIsolate(state, None)
+        with pytest.raises(TypeError, match='positional arguments but 4 were given'):
+            DirectoriesIsolate(state, None, Mock())
+    finally:
+        sys.unraisablehook = original_hook
+
+    assert allocated == []
+
+
+def test_destroyed_isolate_still_reports_declaration(tmp_path, monkeypatch):
+    """Keep answering get_python() after kill() destroyed the isolate's directory.
+
+    The declaration is manager metadata, not isolate resource: destroying the
+    directory must not silence it, and answering must not take the lock. The
+    existing destroyed-isolate test pins DirectoryDoesNotExistError for real
+    work (run/read/set_state/install); this pins that get_python()
+    deliberately stays outside that gate.
+    """
+    manager = Mock()
+    manager.get_python.return_value = '/manager/python'
+    isolate = DirectoriesIsolate(read_directory(tmp_path, None), None, manager=manager)
+    observed_lock = MagicMock()
+    monkeypatch.setattr(isolate, 'lock', observed_lock)
+
+    isolate.kill()
+    assert isolate.used is True
+    assert not isolate.path.exists()
+    observed_lock.reset_mock()
+
+    assert isolate.get_python() == '/manager/python'
+    assert isolate.get_python() == '/manager/python'
+    assert observed_lock.mock_calls == []
+
+
+def test_get_python_does_not_acquire_lock(tmp_path, monkeypatch):
+    """Answer get_python() without touching the isolate's lock.
+
+    Locking a metadata question would serialize it behind real work; the
+    trace lock proves the delegation stays lock-free.
+    """
+    manager = Mock()
+    manager.get_python.return_value = '/manager/python'
+    isolate = DirectoriesIsolate(read_directory(tmp_path, None), None, manager=manager)
+    observed_lock = MagicMock()
+    monkeypatch.setattr(isolate, 'lock', observed_lock)
+
+    assert isolate.get_python() == '/manager/python'
+    assert isolate.get_python() == '/manager/python'
+    assert observed_lock.mock_calls == []
+
+
+def test_get_python_does_not_read_state_or_spawn(tmp_path, monkeypatch):
+    """Answer get_python() without reading the snapshot, touching files or running commands.
+
+    The declaration is manager metadata; deriving it from the snapshot or the
+    directory would make a cheap question do real I/O. Every channel — the
+    isolate's read helpers, tar extraction, subprocesses, filesystem entry
+    points and the manager's state hooks — is blocked with an AssertionError
+    so any reach for it fails the test instead of silently answering.
+    """
+    manager = Mock()
+    manager.get_python.return_value = '/manager/python'
+    monkeypatch.setattr(manager, 'read', Mock(side_effect=AssertionError('manager.read must not be called')))
+    monkeypatch.setattr(manager, '_get', Mock(side_effect=AssertionError('manager._get must not be called')))
+    isolate = DirectoriesIsolate(read_directory(tmp_path, None), None, manager=manager)
+    operations = {
+        name: Mock(side_effect=AssertionError(f'Unexpected access: {name}'))
+        for name in (
+            'builtins.open',
+            'io.open',
+            'os.scandir',
+            'os.listdir',
+            'tarfile.open',
+            'tarfile.TarFile.extractall',
+            'throng.extensions.directories.isolate.read_directory',
+            'throng.extensions.directories.isolate.run',
+        )
+    }
+    with monkeypatch.context() as patcher:
+        for name, spy in operations.items():
+            patcher.setattr(name, spy)
+        assert isolate.get_python() == '/manager/python'
+    for spy in operations.values():
+        spy.assert_not_called()

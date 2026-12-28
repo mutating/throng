@@ -41,3 +41,6 @@ class ProxyManagerWithState(AbstractManager):
 
     def kill(self) -> None:
         ...
+
+    def get_python(self) -> Optional[str]:
+        return self.manager.get_python()

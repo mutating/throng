@@ -1,6 +1,7 @@
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from shlex import join as shell_join
 from threading import Event
 from unittest.mock import MagicMock, Mock, call
 
@@ -43,7 +44,7 @@ def test_get_keeps_preparation_outside_isolate_constructor(tmp_path, monkeypatch
 
     assert getattr(manager, operation)(b'ignored snapshot') is constructor.return_value
 
-    constructor.assert_called_once_with(manager.lock, tmp_path)
+    constructor.assert_called_once_with(manager.lock, tmp_path, manager=manager)
     if operation == 'get' and prepare:
         token = constructor.return_value.chain.call_args.kwargs['token']
         assert isinstance(token, DefaultToken)
@@ -93,7 +94,7 @@ def test_get_preserves_constructor_failure(tmp_path, monkeypatch, failure):
         manager.get(b'ignored')
 
     assert caught.value is error
-    constructor.assert_called_once_with(manager.lock, tmp_path)
+    constructor.assert_called_once_with(manager.lock, tmp_path, manager=manager)
     assert not manager.lock.locked()
 
 
@@ -306,7 +307,7 @@ def test_failed_preparation_releases_lock_before_cleanup(tmp_path, monkeypatch, 
     """Clean up a failed local isolate immediately, after releasing its execution lock."""
     manager = LocalManager(tmp_path, None, ['first', 'bad', 'last'])
     lock = manager.lock
-    isolate = LocalIsolate(lock, tmp_path)
+    isolate = LocalIsolate(lock, tmp_path, manager=manager)
     constructor = Mock(return_value=isolate)
     monkeypatch.setattr('throng.extensions.local.manager.LocalIsolate', constructor)
     events = Mock()
@@ -340,7 +341,7 @@ def test_failed_preparation_releases_lock_before_cleanup(tmp_path, monkeypatch, 
     ) as caught:
         manager.get(b'ignored')
 
-    constructor.assert_called_once_with(lock, tmp_path)
+    constructor.assert_called_once_with(lock, tmp_path, manager=manager)
 
     commands = ['first', 'bad']
     token = events.execute.call_args.kwargs['token']
@@ -385,3 +386,38 @@ def test_get_python_reads_sys_executable_at_call_time(tmp_path, monkeypatch):
 
     monkeypatch.setattr(sys, 'executable', '/second/python')
     assert manager.get_python() == '/second/python'
+
+
+def test_isolate_reports_the_manager_python_declaration(tmp_path, monkeypatch):
+    """Expose the creating manager's declaration through the isolates it builds.
+
+    Isolates are wired to their manager as a Python provider, so an isolate
+    obtained from the manager must answer get_python() with the manager's own
+    declaration instead of repeating, caching or redefining it. A sentinel
+    answer no builtin implementation could produce proves the isolate keeps
+    asking the manager, the scope phase repeats the question through the
+    documented scope() path, and the command phase proves executing a command
+    does not disturb the wiring.
+    """
+    manager = LocalManager(tmp_path, None)
+
+    isolate = manager.get(b'')
+    try:
+        assert isolate.get_python() == sys.executable
+        assert isolate.manager is manager
+
+        declaration = ['/sentinel/python']
+        monkeypatch.setattr(manager, 'get_python', lambda: declaration[0])
+        assert isolate.get_python() == '/sentinel/python'
+
+        declaration[0] = '/another/python'
+        assert isolate.get_python() == '/another/python'
+
+        with manager.scope() as scoped:
+            assert scoped.get_python() == '/another/python'
+            assert scoped.manager is manager
+
+        assert isolate.run(shell_join([sys.executable, '-c', 'pass'])).success
+        assert isolate.get_python() == '/another/python'
+    finally:
+        isolate.kill()

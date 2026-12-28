@@ -1,5 +1,6 @@
 from dataclasses import FrozenInstanceError
 from datetime import datetime
+from pathlib import Path
 from threading import Lock
 
 import pytest
@@ -13,15 +14,16 @@ from throng.abstracts.meta import (
     Resources,
 )
 from throng.extensions.local.isolate import LocalIsolate
+from throng.extensions.local.manager import LocalManager
 
 
 @pytest.mark.mypy_testing
-def test_metadata_accepts_supported_values_and_access() -> None:
+def test_metadata_accepts_supported_values_and_access(tmp_path: Path) -> None:
     """Check the metadata exposed by an isolate and read a populated benchmark.
 
     Separate tuple lengths cover the variadic peer type in mypy.
     """
-    isolate: AbstractIsolate = LocalIsolate(Lock())
+    isolate: AbstractIsolate = LocalIsolate(Lock(), manager=LocalManager(tmp_path, None))
     when = datetime(2026, 10, 19)
     single = BenchmarkResult(7, when, '0.0.2', equivalent=1.5)
     multi = BenchmarkResult(7.5, when, 'custom-3', benchmarker='other-suite', equivalent=2.5)
@@ -68,9 +70,9 @@ def test_metadata_accepts_supported_values_and_access() -> None:
 
 
 @pytest.mark.mypy_testing
-def test_metadata_rejects_unknown_fields() -> None:
+def test_metadata_rejects_unknown_fields(tmp_path: Path) -> None:
     """Catch misspelled fields at each metadata level and misspelled constructor keywords."""
-    isolate: AbstractIsolate = LocalIsolate(Lock())
+    isolate: AbstractIsolate = LocalIsolate(Lock(), manager=LocalManager(tmp_path, None))
     when = datetime(2026, 10, 19)
     result = BenchmarkResult(1, when, '0.0.2')
 
@@ -159,7 +161,7 @@ def test_metadata_requires_optional_result_narrowing() -> None:
 
 
 @pytest.mark.mypy_testing
-def test_metadata_provider_overrides_require_declared_return_types() -> None:
+def test_metadata_provider_overrides_require_declared_return_types(tmp_path: Path) -> None:
     """Check provider override types and build real metadata with a concrete provider."""
     class InvalidId(AbstractIsolate):
         def get_id(self) -> int:  # E: [override]
@@ -185,5 +187,5 @@ def test_metadata_provider_overrides_require_declared_return_types() -> None:
         def get_resources_description(self) -> IsolateResourcesDescription:
             return IsolateResourcesDescription(False, None, True)
 
-    isolate = ValidMetadata(Lock())
+    isolate = ValidMetadata(Lock(), manager=LocalManager(tmp_path, None))
     assert isolate.meta == IsolateMeta('typed-isolate', Resources(benchmarks, False, None, True))

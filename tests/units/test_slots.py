@@ -684,3 +684,121 @@ def test_chained_commands_share_the_same_environment(
     assert directories[0] == directories[1]
     assert (tmp_path / 'created').exists() is (plugin == 'local')
     assert directories[0].exists() is (plugin == 'local')
+
+
+def test_legacy_plugin_isolate_without_manager_raises_only_on_get_python(tmp_path):
+    """Keep a pre-wiring plugin working while its isolate fails loudly on get_python().
+
+    A third-party isolate written before the wiring change never assigns
+    ``self.manager``. Through the public slot registry it must keep serving
+    real work, and only ``get_python()`` may fail — with an AttributeError
+    naming ``manager`` — never a silent None, while the manager itself stays
+    silent (None) exactly as the base contract promises.
+    """
+    class LegacyPluginIsolate(AbstractIsolate):
+        def __init__(self, state):
+            self.state = state
+            self.id = uuid4().hex
+
+        def _run(self, command, token=None):  # noqa: ARG002
+            return SimpleRunResult(command != 'fail')
+
+        def read(self):
+            return self.state
+
+        def kill(self):
+            pass
+
+        def install(self, *_dependencies):
+            pass
+
+        def get_benchmarks(self):
+            return Benchmarks(None, None)
+
+        def get_resources_description(self):
+            return IsolateResourcesDescription(shared=False, shared_with=None, internet=False)
+
+        def get_id(self):
+            return self.id
+
+    class LegacyPluginManager(AbstractManager):
+        def _get(self, state, token=DefaultToken()):  # noqa: B008, ARG002
+            return LegacyPluginIsolate(state)
+
+        def read(self):
+            return b'legacy snapshot'
+
+    @throng.plugin(unique=True)
+    def legacy_test_plugin(path='.', exclude=None, prepare=None):
+        return LegacyPluginManager(path, exclude, prepare)
+
+    try:
+        manager = throng['legacy_test_plugin'](tmp_path)['legacy_test_plugin']
+        assert manager.get_python() is None
+        with manager.scope as isolate:
+            assert isolate.read() == b'legacy snapshot'
+            assert isolate.run('work').success
+            assert [result.success for result in isolate.chain('a', 'b')] == [True, True]
+            assert not hasattr(isolate, 'manager')
+            with pytest.raises(AttributeError, match=match("'LegacyPluginIsolate' object has no attribute 'manager'")):
+                isolate.get_python()
+    finally:
+        del throng['legacy_test_plugin']
+
+
+def test_external_plugin_isolate_reports_absent_declaration_as_none(tmp_path):
+    """Report a silent third-party manager's None through its wired isolate.
+
+    A plugin that declares no Python must yield None through the whole public
+    path — slot registry, factory, manager, _get — and the isolate must keep
+    the creating manager by identity, proving the wiring added for the
+    declaration stores the manager as given instead of copying or wrapping it.
+    """
+    class SilentPluginIsolate(AbstractIsolate):
+        def __init__(self, state, manager):
+            self.manager = manager
+            self.state = state
+            self.id = uuid4().hex
+
+        def _run(self, command, token=None):  # noqa: ARG002
+            return SimpleRunResult(True)
+
+        def read(self):
+            return self.state
+
+        def kill(self):
+            pass
+
+        def install(self, *_dependencies):
+            pass
+
+        def get_benchmarks(self):
+            return Benchmarks(None, None)
+
+        def get_resources_description(self):
+            return IsolateResourcesDescription(shared=False, shared_with=None, internet=False)
+
+        def get_id(self):
+            return self.id
+
+    class SilentPluginManager(AbstractManager):
+        def _get(self, state, token=DefaultToken()):  # noqa: B008, ARG002
+            return SilentPluginIsolate(state, self)
+
+        def read(self):
+            return b'silent snapshot'
+
+    @throng.plugin(unique=True)
+    def silent_test_plugin(path='.', exclude=None, prepare=None):
+        return SilentPluginManager(path, exclude, prepare)
+
+    try:
+        manager = throng['silent_test_plugin'](tmp_path)['silent_test_plugin']
+        isolate = manager.get(manager.read())
+        try:
+            assert isolate.get_python() is None
+            assert isolate.manager is manager
+        finally:
+            isolate.kill()
+    finally:
+        del throng['silent_test_plugin']
